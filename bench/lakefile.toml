@@ -1,0 +1,21 @@
+name = "tla-lean-bench"
+version = "0.1.0"
+defaultTargets = ["tla-profile"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+pp.unicode.fun = true
+
+[[require]]
+name = "tla-lean"
+path = ".."
+
+[[require]]
+name = "LeanProfiler"
+git = "https://github.com/lean-dojo/LeanProfiler"
+rev = "main"
+
+[[lean_exe]]
+name = "tla-profile"
+root = "ProfileMain"

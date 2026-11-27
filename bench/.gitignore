@@ -1,0 +1,6 @@
+.lake/
+build/
+results/
+*_TTrace_*
+*.json
+!lake-manifest.json
