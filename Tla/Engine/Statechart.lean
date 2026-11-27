@@ -192,7 +192,14 @@ def runStatechartJson (env : EvalEnv)
     if !(← TlaValue.asBool v) then
       return ← evalErr s!"Assumption {assm.name.getD "(unnamed)"} is false." .eval
 
-  let (initExpr, nextExpr, _, fairness) ← resolveInitNext env
+  let (initExpr, nextExpr, _, fairness, specHyps) ←
+    match env.config.specification with
+    | some specName =>
+      let full ← extractFullSpec env specName
+      pure (full.initExpr, full.nextExpr, full.subscriptExpr, full.fairness, full.hypotheses)
+    | none =>
+      let (ie, ne, se, fa) ← resolveInitNext env
+      pure (ie, ne, se, fa, #[])
   let actions := splitNextActions env nextExpr
   let symGroup? ← buildSymmetryGroup env
   let invNames := env.config.invariants
@@ -275,7 +282,9 @@ def runStatechartJson (env : EvalEnv)
         if !(← TlaValue.asBool pv) then
           let r : RuleRef := { kind := "property", name := pName }
           bugMap := recordBugIfFirst r { rule := r, startId := id, path := #[] } bugMap
-      for (pName, pExpr) in classified.stateInvs do
+      for idx in [:classified.stateInvs.size] do
+        let (tlcName, pExpr) := classified.stateInvs[idx]!
+        let pName := classified.stateInvPropNames.getD idx tlcName
         let (pv, rt5) ← evalStateExpr env pExpr st rt
         rt := rt5
         if !(← TlaValue.asBool pv) then
@@ -352,7 +361,9 @@ def runStatechartJson (env : EvalEnv)
           for r in brokenInvs do
             let bug := reconstructScBug entries r newId
             bugMap := recordBugIfFirst r bug bugMap
-          for (pName, pExpr) in classified.stateInvs do
+          for idx in [:classified.stateInvs.size] do
+            let (tlcName, pExpr) := classified.stateInvs[idx]!
+            let pName := classified.stateInvPropNames.getD idx tlcName
             let (pv, rt7) ← evalStateExpr env pExpr nextSt rt
             rt := rt7
             if !(← TlaValue.asBool pv) then
@@ -386,8 +397,9 @@ def runStatechartJson (env : EvalEnv)
         let bug := reconstructScBug entries deadlockRule u
         bugMap := recordBugIfFirst deadlockRule bug bugMap
 
-  -- 3. Temporal liveness properties (only when complete graph, i.e., `!cut`!)
-  if !cut && !classified.liveness.isEmpty then
+  -- 3. Temporal liveness & safety-temporal properties (only when complete graph, i.e., `!cut`!)
+  let allTempProps := classified.safetyTemporal ++ classified.liveness
+  if !cut && !allTempProps.isEmpty then
     -- Build StateGraph restricted to non-past states
     let mut nonPastIdxOf : Array (Option Nat) := Array.replicate entries.size none
     let mut origIdOf : Array Nat := #[]
@@ -408,7 +420,7 @@ def runStatechartJson (env : EvalEnv)
           gEdges := gEdges.set! fu ((gEdges[fu]!).push (tv, ed.action))
         | _, _ => pure ()
     let sg : StateGraph := { states := gStates, inits := gInits, edges := gEdges }
-    let liveViols ← checkTemporalProperties env sg fairness classified.liveness false
+    let liveViols ← checkTemporalProperties env sg fairness allTempProps false specHyps
     for lv in liveViols do
       let r : RuleRef := { kind := "property", name := lv.propName }
       if !lv.steps.isEmpty then

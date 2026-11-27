@@ -1309,7 +1309,8 @@ def runTypedBfsSingle (rawSpec : TypedSpec) : TypedBfsResult := Id.run do
         curLevel := ByteArray.copySlice initBuf 0 curLevel curLevel.size stride false
   if initDist == 0 then
     return { status := .ok, generatedStates := generated, distinctStates := 0,
-             initialGenerated := initGen, initialDistinct := 0, depth := 0 }
+             initialGenerated := initGen, initialDistinct := 0,
+             depth := if initGen > 0 then 1 else 0 }
   let mut depth : Nat := 1
   let mut childBuf := mkZeroBytes stride
   while curLevel.size > 0 do
@@ -1877,7 +1878,8 @@ def runTypedBfsParallel (rawSpec : TypedSpec) (numWorkers : Nat) : IO TypedBfsRe
         initSlices := initSlices'.set! dest sl'
   if initDist == 0 then
     return { status := .ok, generatedStates := initGen, distinctStates := 0,
-             initialGenerated := initGen, initialDistinct := 0, depth := 0 }
+             initialGenerated := initGen, initialDistinct := 0,
+             depth := if initGen > 0 then 1 else 0 }
   -- Spawn W - 1 persistent dedicated worker threads ONCE; run worker 0 on current thread!
   let barrier ← Std.Barrier.new wCount
   let slot0 ← BspRoundSlot.new wCount

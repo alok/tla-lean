@@ -690,13 +690,25 @@ private partial def compileTExpr (ctx : CompileCtx) (e : Expr)
         | .denseU8 domVals domIdx isBool valAtoms =>
           let (idxE, _) ← compileDenseIdx ctx args[0]! domVals domIdx
           let ty := if isBool then .bool else .atom valAtoms
-          return (.readDenseU8 slot.byteOff domVals.size idxE, ty)
+          match idxE with
+          | .constU64 ci =>
+            if ci.toNat < domVals.size then return (.readU8 (slot.byteOff + ci.toNat), ty)
+            else return (.readDenseU8 slot.byteOff domVals.size idxE, ty)
+          | _ => return (.readDenseU8 slot.byteOff domVals.size idxE, ty)
         | .denseI64 domVals domIdx =>
           let (idxE, _) ← compileDenseIdx ctx args[0]! domVals domIdx
-          return (.readDenseU64 slot.byteOff domVals.size idxE, .int)
+          match idxE with
+          | .constU64 ci =>
+            if ci.toNat < domVals.size then return (.readU64 (slot.byteOff + ci.toNat * 8), .int)
+            else return (.readDenseU64 slot.byteOff domVals.size idxE, .int)
+          | _ => return (.readDenseU64 slot.byteOff domVals.size idxE, .int)
         | .denseBitSet64 domVals domIdx elemUniv =>
           let (idxE, _) ← compileDenseIdx ctx args[0]! domVals domIdx
-          return (.readDenseU64 slot.byteOff domVals.size idxE, .bitset elemUniv)
+          match idxE with
+          | .constU64 ci =>
+            if ci.toNat < domVals.size then return (.readU64 (slot.byteOff + ci.toNat * 8), .bitset elemUniv)
+            else return (.readDenseU64 slot.byteOff domVals.size idxE, .bitset elemUniv)
+          | _ => return (.readDenseU64 slot.byteOff domVals.size idxE, .bitset elemUniv)
         | .smallSeq8 atoms =>
           let (idxE, _) ← compileTExpr ctx args[0]! (some .int)
           return (.seqAt (.readU64 slot.byteOff) idxE, .atom atoms)
@@ -986,6 +998,8 @@ where
 private partial def specializeGuardExpr (e : TExpr) : TGuard :=
   match e with
   | .constU64 1 => .constTrue
+  | .readU8 off => .neByte off 0
+  | .notBool (.readU8 off) => .eqByte off 0
   | .eqU64 (.readU8 off) (.constU64 v) | .eqU64 (.constU64 v) (.readU8 off) =>
     if v < 256 then .eqByte off v.toUInt8 else .expr e
   | .neU64 (.readU8 off) (.constU64 v) | .neU64 (.constU64 v) (.readU8 off) =>
@@ -1040,24 +1054,57 @@ private partial def specializeGuardExpr (e : TExpr) : TGuard :=
 /-- Compile an invariant or constraint conjunct directly into a specialized `TGuard`,
     handling high-level `v \in [D -> R]` checks and unrolling small constant `\A` quantifiers! -/
 private partial def compileConjunctGuard (ctx : CompileCtx) (e : Expr) : Option TGuard := do
-  -- Unroll small single-bound `\A x \in C : P(x)` (|C| ≤ 16) into zero-allocation specialized `TGuard.allOf`!
-  -- (e.g. `Philosophers.NoSharedFork` unrolls into 5 direct `impl (eqByte ..) (and2 (eqU64 ..) (eqU64 ..))`!)
+  -- Unroll small constant `\A x1 \in C1, ... : P` (total instances ≤ 36) into zero-allocation `TGuard.allOf`!
+  -- (e.g. `Philosophers.NoSharedFork`, `Bakery.MutualExclusion`, etc.!)
   match e with
-  | .forallExpr #[bd] body =>
-    match bd.pattern with
-    | .var vName =>
-      if let some domVal := tryEvalConst ctx bd.domain then
-        if let .ok elems := TlaValue.toSetArray domVal 16 then
-          if elems.size ≤ 16 then
-            let mut subGuards : Array TGuard := Array.mkEmpty elems.size
-            let mut allOk := true
-            for el in elems do
-              match compileConjunctGuard { ctx with constLocals := ctx.constLocals.insert vName el } body with
+  | .forallExpr bounds body =>
+    if !bounds.isEmpty && bounds.size ≤ 2 then
+      -- Estimate product size first so we don't explode on large multi-bound quantifiers (Commit uses `noPairBytes`!)
+      let mut domSets : Array (String × Array TlaValue) := #[]
+      let mut prodSz : Nat := 1
+      let mut canUnroll := true
+      for bd in bounds do
+        match bd.pattern with
+        | .var vName =>
+          match tryEvalConst ctx bd.domain with
+          | some domVal =>
+            match TlaValue.toSetArray domVal 17 with
+            | .ok elems =>
+              if elems.size > 16 || prodSz * elems.size > 36 then
+                canUnroll := false; break
+              prodSz := prodSz * elems.size
+              domSets := domSets.push (vName, elems)
+            | .error _ => canUnroll := false; break
+          | none => canUnroll := false; break
+        | .tuple _ => canUnroll := false; break
+      if canUnroll && domSets.size == bounds.size then
+        if bounds.size == 1 then
+          let (v1, els1) := domSets[0]!
+          let mut subGuards : Array TGuard := Array.mkEmpty els1.size
+          let mut allOk := true
+          for el in els1 do
+            match compileConjunctGuard { ctx with constLocals := ctx.constLocals.insert v1 el } body with
+            | some .constTrue => pure ()
+            | some g => subGuards := subGuards.push g
+            | none => allOk := false; break
+          if allOk then
+            return if subGuards.isEmpty then .constTrue else .allOf subGuards
+        else if bounds.size == 2 then
+          let (v1, els1) := domSets[0]!
+          let (v2, els2) := domSets[1]!
+          let mut subGuards : Array TGuard := Array.mkEmpty (els1.size * els2.size)
+          let mut allOk := true
+          for e1 in els1 do
+            let loc1 := ctx.constLocals.insert v1 e1
+            for e2 in els2 do
+              let loc2 := loc1.insert v2 e2
+              match compileConjunctGuard { ctx with constLocals := loc2 } body with
+              | some .constTrue => pure ()
               | some g => subGuards := subGuards.push g
               | none => allOk := false; break
-            if allOk then
-              return .allOf subGuards
-    | _ => pure ()
+            if !allOk then break
+          if allOk then
+            return if subGuards.isEmpty then .constTrue else .allOf subGuards
   | _ => pure ()
   -- Special fast pattern: `v \in [D -> R]` where `v` is a dense fixed-domain function variable!
   match e with
@@ -1129,10 +1176,10 @@ private partial def compileConjunctGuard (ctx : CompileCtx) (e : Expr) : Option 
             for be in baseElems do
               let id ← elemUniv.find? be
               if h : id < 64 then mask := mask.insert ⟨id, h⟩ else none
-            -- Check each slot's bitset is a subset of `mask`
-            let locIdx := ctx.nextLocalIdx
-            return .expr (.forallRange locIdx domVals.size
-              (.bsSubset (.readDenseU64 slot.byteOff domVals.size (.localVar locIdx)) (.constU64 mask.bits)))
+            -- Check each slot's bitset is a subset of `mask` via direct `TGuard.allOf`!
+            let gs := Array.ofFn (n := domVals.size) fun i =>
+              TGuard.subsetMask (slot.byteOff + i.val * 8) mask.bits
+            return .allOf gs
           | _ => none
         | _ => pure ()
   | _ => pure ()
@@ -1340,6 +1387,15 @@ private def compileVarAssign (ctx : CompileCtx) (slot : VarSlot) (rhs : Expr) : 
             | .bsInsert (.readU64 o) (.constU64 bit) =>
               if o == elemOff && bit < 64 then out := out.push (.orU64Const elemOff ((1 : UInt64) <<< bit))
               else out := out.push (.setU64Expr elemOff ve)
+            | .bsUnion (.readU64 o) (.constU64 mask) | .bsUnion (.constU64 mask) (.readU64 o) =>
+              if o == elemOff then out := out.push (.orU64Const elemOff mask)
+              else out := out.push (.setU64Expr elemOff ve)
+            | .bsErase (.readU64 o) (.constU64 bit) =>
+              if o == elemOff && bit < 64 then out := out.push (.andNotU64Const elemOff ((1 : UInt64) <<< bit))
+              else out := out.push (.setU64Expr elemOff ve)
+            | .bsDiff (.readU64 o) (.constU64 mask) =>
+              if o == elemOff then out := out.push (.andNotU64Const elemOff mask)
+              else out := out.push (.setU64Expr elemOff ve)
             | _ => out := out.push (.setU64Expr elemOff ve)
           else none
         | _ => none
@@ -1468,15 +1524,34 @@ where
       let bd := bounds[bi]
       match bd.pattern with
       | .var vName =>
-        let domVal ← tryEvalConst ctx bd.domain
-        let elems ← (TlaValue.toSetArray domVal 64).toOption
-        let mut out : Array ActionBuilder := #[]
-        for elem in elems do
-          let ctx' := { ctx with constLocals := ctx.constLocals.insert vName elem }
-          let br ← compileExistsAction ctx' bounds (bi + 1) body builders
-          out := out ++ br
-          if out.size > 256 then none
-        return out
+        match tryEvalConst ctx bd.domain with
+        | some domVal =>
+          let elems ← (TlaValue.toSetArray domVal 64).toOption
+          let mut out : Array ActionBuilder := #[]
+          for elem in elems do
+            let ctx' := { ctx with constLocals := ctx.constLocals.insert vName elem }
+            let br ← compileExistsAction ctx' bounds (bi + 1) body builders
+            out := out ++ br
+            if out.size > 256 then none
+          return out
+        | none =>
+          -- Dynamic bitset-typed domain `\E j \in unchecked[i] : body(j)`!
+          -- Unroll over finite `elemUniv` (≤ 16 elements) guarded by `j \in domTe` (`TGuard.bitSet`)!
+          let (domTe, domTy) ← compileTExpr ctx bd.domain none
+          match domTy with
+          | .bitset elemUniv =>
+            if elemUniv.values.size > 16 then none
+            let mut out : Array ActionBuilder := #[]
+            for bitIdx in [:elemUniv.values.size] do
+              let elem := elemUniv.values[bitIdx]!
+              let memGuard := specializeGuardExpr (.bsMem (.constU64 bitIdx.toUInt64) domTe)
+              let guardedBuilders := builders.map fun b => { b with guards := b.guards.push memGuard }
+              let ctx' := { ctx with constLocals := ctx.constLocals.insert vName elem }
+              let br ← compileExistsAction ctx' bounds (bi + 1) body guardedBuilders
+              out := out ++ br
+              if out.size > 256 then none
+            return out
+          | _ => none
       | .tuple _ => none
     else
       compileActionAst ctx body builders

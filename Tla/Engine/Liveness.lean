@@ -97,19 +97,33 @@ partial def exprLevel (env : EvalEnv) (e : Expr) (vis : Std.HashSet String := {}
 
 /-- Classified `.cfg` `PROPERTY` items for unified safety + liveness checking. -/
 structure ClassifiedProperties where
-  initialPreds : Array (String × Expr) := #[]
-  stateInvs    : Array (String × Expr) := #[]
-  actionProps  : Array (String × Expr) := #[]
-  liveness     : Array (String × Expr) := #[]
+  initialPreds       : Array (String × Expr) := #[]
+  /-- State-level `[]P` properties with TLC invariant name (unwraps `[]InvName` → `InvName`). -/
+  stateInvs          : Array (String × Expr) := #[]
+  /-- Original `.cfg` property names parallel to `stateInvs` (used by `--statechart-json`). -/
+  stateInvPropNames  : Array String := #[]
+  actionProps        : Array (String × Expr) := #[]
+  /-- Safety-like temporal properties (`[](P => []Q)`) checked even under `-lncheck off`. -/
+  safetyTemporal     : Array (String × Expr) := #[]
+  liveness           : Array (String × Expr) := #[]
   deriving Inhabited
 
-/-- Unfold a 0-arity property operator if its body is a temporal formula or conjunction. -/
+/-- Substitute 0-arity `LET` definitions into `body` (for `LET` inside temporal/property formulas). -/
+private def inlineLetDefs (defs : Array LetDecl) (body : Expr) : Expr :=
+  let sMap : Std.HashMap String Expr := defs.foldl (init := {}) fun m d =>
+    match d with
+    | .opDef od => if od.params.isEmpty && !od.isRecursive && !od.isFuncDef then m.insert od.name od.body else m
+    | _ => m
+  if sMap.isEmpty then body else substExpr sMap body
+
+/-- Unfold a 0-arity property operator if its body is a temporal formula, `LET`, or conjunction. -/
 private partial def unfoldProp (env : EvalEnv) (e : Expr) (vis : Std.HashSet String := {})
     (fuel : Nat := 16) : Expr :=
   if fuel == 0 then e
   else
     match e with
     | .label _ _ b => unfoldProp env b vis (fuel - 1)
+    | .letIn defs body => unfoldProp env (inlineLetDefs defs body) vis (fuel - 1)
     | .ident name =>
       if vis.contains name then e
       else match lookupZeroArityOp env name with
@@ -117,8 +131,27 @@ private partial def unfoldProp (env : EvalEnv) (e : Expr) (vis : Std.HashSet Str
         | none => e
     | _ => e
 
+/-- Extract the TLC invariant name when a `PROPERTY` has the form `[]NamedInv`
+    (e.g., `QuietWhenStopped == []LoudWhenStopped` reports `LoudWhenStopped` in TLC!). -/
+private def unwrapAlwaysIdentName (fallback : String) : Expr → String
+  | .ident name => name
+  | .label _ _ b => unwrapAlwaysIdentName fallback b
+  | _ => fallback
+
+/-- Detect safety-like `[](P => []Q)` where `P` and `Q` are state-level (level ≤ 1). -/
+private def isSafetyLikeTemporal (env : EvalEnv) (e : Expr) : Bool :=
+  match unfoldProp env e with
+  | .unary .always inner =>
+    match unfoldProp env inner with
+    | .binary .implies p rhs =>
+      match unfoldProp env rhs with
+      | .unary .always q => exprLevel env p ≤ 1 && exprLevel env q ≤ 1
+      | _ => false
+    | _ => false
+  | _ => false
+
 /-- Classify all `.cfg` `PROPERTY` names into initial predicates, `[]P` invariants,
-    `[][A]_v` action properties, and true temporal/liveness formulas. -/
+    `[][A]_v` action properties, safety-like temporal properties, and true liveness formulas. -/
 partial def classifyProperties (env : EvalEnv) (propNames : Array String) : ClassifiedProperties := Id.run do
   let mut res : ClassifiedProperties := {}
   let rec addOne (name : String) (e : Expr) (acc : ClassifiedProperties) (fuel : Nat) : ClassifiedProperties :=
@@ -132,20 +165,151 @@ partial def classifyProperties (env : EvalEnv) (propNames : Array String) : Clas
         let inner' := unfoldProp env inner
         let lvl := exprLevel env inner'
         if lvl ≤ 1 then
-          { acc with stateInvs := acc.stateInvs.push (name, inner') }
+          let tlcName := unwrapAlwaysIdentName name inner
+          { acc with
+            stateInvs := acc.stateInvs.push (tlcName, inner')
+            stateInvPropNames := acc.stateInvPropNames.push name }
         else if lvl == 2 then
           { acc with actionProps := acc.actionProps.push (name, inner') }
+        else if isSafetyLikeTemporal env e' then
+          { acc with safetyTemporal := acc.safetyTemporal.push (name, e') }
         else
           { acc with liveness := acc.liveness.push (name, e') }
       | _ =>
         let lvl := exprLevel env e'
         if lvl ≤ 1 then
           { acc with initialPreds := acc.initialPreds.push (name, e') }
+        else if isSafetyLikeTemporal env e' then
+          { acc with safetyTemporal := acc.safetyTemporal.push (name, e') }
         else
           { acc with liveness := acc.liveness.push (name, e') }
   for pn in propNames do
     res := addOne pn (.ident pn) res 16
   return res
+
+/-- Extended `SPECIFICATION` decomposition supporting:
+    - `LET` wrappers around `Spec` or `[][Next]_v`
+    - Conditional fairness `IF c THEN WF_v(A) ELSE WF_v(B)` (constant or state-guarded)
+    - Arbitrary temporal hypotheses (`<>(x=2)`, `[]<>(x=2)`, `[](LET t == P IN t)`)! -/
+structure FullSpecComponents where
+  initExpr      : Expr
+  nextExpr      : Expr
+  subscriptExpr : Option Expr := none
+  fairness      : Array FairnessClause := #[]
+  hypotheses    : Array Expr := #[]
+  deriving Inhabited
+
+/-- Resolve a `SPECIFICATION` formula into `(Init, Next, Subscript?, Fairness, TemporalHypotheses)`.
+    Also rejects constant-level `[]TRUE` / `[]StatePred` (non-LET) per TLC `SpecProcessor` rules! -/
+partial def extractFullSpec (env : EvalEnv) (specName : String) : EvalM FullSpecComponents := do
+  -- Reject if `specName` was overridden with a constant value (`CONSTANT Spec = 3`)!
+  if let some cv := env.constants.get? specName then
+    return ← evalErr s!"The value of {specName} is equal to {TlaValue.formatValue cv}" .configError
+  let od ← match lookupZeroArityOp env specName with
+    | some o => pure o
+    | none => return ← evalErr s!"SPECIFICATION operator '{specName}' is not defined." .configError
+  let rec walk (e : Expr) (vis : Std.HashSet String)
+      (init? : Option Expr) (next? : Option Expr) (sub? : Option Expr)
+      (fair : Array FairnessClause) (hyps : Array Expr) (fuel : Nat) :
+      EvalM (Option Expr × Option Expr × Option Expr × Array FairnessClause × Array Expr) := do
+    if fuel == 0 then
+      return (init?, next?, sub?, fair, hyps)
+    match e with
+    | .label _ _ b => walk b vis init? next? sub? fair hyps (fuel - 1)
+    | .letIn defs body =>
+      walk (inlineLetDefs defs body) vis init? next? sub? fair hyps (fuel - 1)
+    | .conj items _ =>
+      let mut i? := init?; let mut n? := next?; let mut s? := sub?
+      let mut f := fair; let mut h := hyps
+      for item in items do
+        let (i2, n2, s2, f2, h2) ← walk item vis i? n? s? f h (fuel - 1)
+        i? := i2; n? := n2; s? := s2; f := f2; h := h2
+      return (i?, n?, s?, f, h)
+    | .unary .always inner =>
+      match inner with
+      | .boxAction act sub =>
+        let next' := match next? with
+          | none => some act
+          | some prev => some (.conj #[prev, act] false)
+        return (init?, next', sub?.orElse fun _ => some sub, fair, hyps)
+      | .letIn defs body =>
+        match body with
+        | .boxAction act sub =>
+          let act' := inlineLetDefs defs act
+          let sub' := inlineLetDefs defs sub
+          let next' := match next? with
+            | none => some act'
+            | some prev => some (.conj #[prev, act'] false)
+          return (init?, next', sub?.orElse fun _ => some sub', fair, hyps)
+        | _ =>
+          -- `LET`-wrapped `[]P` acts as a temporal hypothesis in TLC (`box_of_let_constrains_behaviors`)!
+          return (init?, next?, sub?, fair, hyps.push (.unary .always (inlineLetDefs defs body)))
+      | _ =>
+        -- Check `[]<>P` or nested temporal hypotheses vs illegal `[]StatePred`
+        let lvl := exprLevel env inner
+        if lvl ≥ 3 then
+          return (init?, next?, sub?, fair, hyps.push e)
+        else
+          return ← evalErr s!"TLC cannot handle the temporal formula in SPECIFICATION '{specName}'." .eval
+    | .unary .eventually _ | .binary .leadsTo _ _ | .binary .plusArrow _ _ =>
+      return (init?, next?, sub?, fair, hyps.push e)
+    | .weakFairness sub act =>
+      return (init?, next?, sub?, fair.push { isStrong := false, subscript := sub, action := act }, hyps)
+    | .strongFairness sub act =>
+      return (init?, next?, sub?, fair.push { isStrong := true, subscript := sub, action := act }, hyps)
+    | .ite cond thenBr elseBr =>
+      -- Support `IF c THEN WF_v(A) ELSE WF_v(B)` inside SPECIFICATION!
+      if exprLevel env e ≥ 3 then
+        match evalConstExpr env cond with
+        | .ok (cv, _) =>
+          if ← TlaValue.asBool cv then
+            walk thenBr vis init? next? sub? fair hyps (fuel - 1)
+          else
+            walk elseBr vis init? next? sub? fair hyps (fuel - 1)
+        | .error _ =>
+          -- State-dependent conditional fairness: guard each branch's action with `cond` / `~cond`!
+          let guardFair (g : Expr) (br : Expr) : Option (Array FairnessClause) :=
+            match unfoldProp env br with
+            | .weakFairness s a => some #[{ isStrong := false, subscript := s, action := .conj #[g, a] false }]
+            | .strongFairness s a => some #[{ isStrong := true, subscript := s, action := .conj #[g, a] false }]
+            | .boolLit true => some #[]
+            | _ => none
+          match guardFair cond thenBr, guardFair (.unary .not cond) elseBr with
+          | some f1, some f2 => return (init?, next?, sub?, fair ++ f1 ++ f2, hyps)
+          | _, _ => return (init?, next?, sub?, fair, hyps.push e)
+      else
+        let init' := match init? with | none => some e | some p => some (.conj #[p, e] false)
+        return (init', next?, sub?, fair, hyps)
+    | .ident name =>
+      if let some cv := env.constants.get? name then
+        match cv with
+        | .bool true => return (init?, next?, sub?, fair, hyps)
+        | .bool false =>
+          return ← evalErr s!"The spec is trivially false because {name} is false." .configError
+        | other =>
+          return ← evalErr s!"The operator {name}, which equals {TlaValue.formatValue other}, cannot be used as a spec." .configError
+      if !vis.contains name then
+        if let some innerOd := lookupZeroArityOp env name then
+          if exprLevel env innerOd.body (vis.insert name) ≥ 3 then
+            return ← walk innerOd.body (vis.insert name) init? next? sub? fair hyps (fuel - 1)
+      let init' := match init? with | none => some e | some p => some (.conj #[p, e] false)
+      return (init', next?, sub?, fair, hyps)
+    | .angleAction _ _ =>
+      return ← evalErr s!"TLC cannot handle this conjunct of the spec." .configError
+    | _ =>
+      if exprLevel env e ≥ 3 then
+        return (init?, next?, sub?, fair, hyps.push e)
+      else
+        let init' := match init? with | none => some e | some p => some (.conj #[p, e] false)
+        return (init', next?, sub?, fair, hyps)
+  let (init?, next?, sub?, fair, hyps) ← walk od.body (Std.HashSet.ofList [specName]) none none none #[] #[] 32
+  let initE ← match init? with
+    | some e => pure e
+    | none => return ← evalErr s!"The configuration file did not specify the initial state predicate." .configError
+  let nextE ← match next? with
+    | some e => pure e
+    | none => return ← evalErr s!"SPECIFICATION '{specName}' does not specify a [][Next]_v action." .configError
+  return { initExpr := initE, nextExpr := nextE, subscriptExpr := sub?, fairness := fair, hypotheses := hyps }
 
 -- ============================================================================
 -- 2. Behavior Graph & Liveness Counterexample Types
@@ -155,8 +319,11 @@ partial def classifyProperties (env : EvalEnv) (propNames : Array String) : Clas
 structure StateGraph where
   states : Array (Array TlaValue)
   inits  : Array Nat
-  /-- For each state `u`, outgoing `(targetStateIdx, actionName)` edges (non-stuttering). -/
+  /-- For each state `u`, outgoing `(targetStateIdx, actionName)` edges. -/
   edges  : Array (Array (Nat × String))
+  /-- Optional concrete successor states parallel to `edges` (before `VIEW` collapse),
+      ensuring `<<A>>_v(s, s')` evaluates accurately on view-merged self-loops! -/
+  edgeNextStates : Array (Array (Array TlaValue)) := #[]
   deriving Inhabited
 
 /-- Counterexample lasso returned when a temporal property is violated. -/
@@ -213,6 +380,16 @@ private partial def lowerTemporalExpr (env : EvalEnv) (e : Expr)
   | .boolLit true => return (.tt, atoms)
   | .boolLit false => return (.ff, atoms)
   | .label _ _ b => lowerTemporalExpr env b atoms vis (fuel - 1)
+  | .letIn defs body => lowerTemporalExpr env (inlineLetDefs defs body) atoms vis (fuel - 1)
+  | .ite c t el =>
+    if exprLevel env e vis ≤ 1 then
+      let id := atoms.size
+      return (.atom id, atoms.push e)
+    else
+      let (fc, a1) ← lowerTemporalExpr env c atoms vis (fuel - 1)
+      let (ft, a2) ← lowerTemporalExpr env t a1 vis (fuel - 1)
+      let (fe, a3) ← lowerTemporalExpr env el a2 vis (fuel - 1)
+      return (.or (.and fc ft) (.and fc.negate fe), a3)
   | .ident name =>
     if exprLevel env e vis ≤ 1 then
       let id := atoms.size
@@ -304,10 +481,13 @@ private def compileFairnessClauses (env : EvalEnv) (graph : StateGraph)
     let mut takenAdj : Array (Array Nat) := Array.replicate n #[]
     for u in [:n] do
       let s := graph.states[u]!
+      let uEdges := graph.edges[u]!
+      let uNexts := graph.edgeNextStates.getD u #[]
       let mut taken : Array Nat := #[]
-      for (v, _) in graph.edges[u]! do
-        let s' := graph.states[v]!
-        -- Evaluate `<<A>>_v` on transition `(s, s')`
+      for k in [:uEdges.size] do
+        let (v, _) := uEdges[k]!
+        let s' := uNexts.getD k graph.states[v]!
+        -- Evaluate `<<A>>_v` on concrete transition `(s, s')` (accurate even under VIEW collapse!)
         let (okVal, _) ← evalTransitionExpr env angleAct s s'
         if ← TlaValue.asBool okVal then
           if !taken.contains v then
@@ -657,6 +837,113 @@ private def checkGeneralTableau (env : EvalEnv) (graph : StateGraph)
 -- 7. Top-Level Liveness Entry Point (`checkTemporalProperties`)
 -- ============================================================================
 
+/-- Check `[]<>A` where `A` is an action-level predicate (e.g. `[]<><<x' = 99>>_x`):
+    `¬([]<>A) = <>[]¬A`: fair cycle taking NO edge that satisfies `A(s, s')`! -/
+private def checkAlwaysEventuallyAction (env : EvalEnv) (graph : StateGraph)
+    (fairness : Array CompiledFairness) (propName : String) (actPred : Expr) :
+    EvalM (Option LivenessViolation) := do
+  let n := graph.states.size
+  let baseAdj := buildAdjWithStuttering graph
+  let mut adjNoAct : Array (Array Nat) := Array.mkEmpty n
+  for u in [:n] do
+    let s := graph.states[u]!
+    let uEdges := graph.edges[u]!
+    let uNexts := graph.edgeNextStates.getD u #[]
+    let mut forbidden : Array Nat := #[]
+    for k in [:uEdges.size] do
+      let (v, _) := uEdges[k]!
+      let s' := uNexts.getD k graph.states[v]!
+      let (okVal, _) ← evalTransitionExpr env actPred s s'
+      if ← TlaValue.asBool okVal then
+        if !forbidden.contains v then forbidden := forbidden.push v
+    -- Also check stuttering self-loop `(s, s)` if not already an explicit edge
+    if !forbidden.contains u then
+      let (stutVal, _) ← evalTransitionExpr env actPred s s
+      if ← TlaValue.asBool stutVal then
+        forbidden := forbidden.push u
+    let allowedNbrs := (baseAdj[u]!).filter fun v => !forbidden.contains v
+    adjNoAct := adjNoAct.push allowedNbrs
+  -- Cycle must stay inside `adjNoAct` (using full graph for stem reachability via 2-phase product!)
+  let n2 := 2 * n
+  let mut adj2 : Array (Array Nat) := Array.replicate n2 #[]
+  let mut inits2 : Array Nat := #[]
+  for u in graph.inits do
+    inits2 := inits2.push (2 * u)
+    inits2 := inits2.push (2 * u + 1)
+  for u in [:n] do
+    let mut nbrs0 : Array Nat := #[]
+    for v in baseAdj[u]! do
+      nbrs0 := nbrs0.push (2 * v)
+      nbrs0 := nbrs0.push (2 * v + 1)
+    let nbrs1 := (adjNoAct[u]!).map fun v => 2 * v + 1
+    adj2 := adj2.set! (2 * u) nbrs0
+    adj2 := adj2.set! (2 * u + 1) nbrs1
+  let phase1Mask : Array Bool := Array.ofFn (n := n2) fun idx => idx.val % 2 == 1
+  let proj : Nat → Nat := fun node => node / 2
+  let branches := buildFairnessBranches n2 fairness (some phase1Mask) #[] #[] proj
+  for br in branches do
+    if let some lasso := findAcceptingLasso n2 adj2 inits2 br then
+      return some (lassoToViolation graph propName lasso proj)
+  return none
+
+/-- Check safety-like temporal properties `[](P => []Q)` via exact 2-phase shortest-path BFS
+    (runs even under `-lncheck off` and returns a finite safety trace ending at `¬Q`, exit 12!). -/
+def checkSafetyTemporal (env : EvalEnv) (graph : StateGraph)
+    (props : Array (String × Expr)) :
+    EvalM (Option (String × Array (Option String × Nat))) := do
+  let n := graph.states.size
+  if props.isEmpty || n == 0 then return none
+  for (propName, propExpr) in props do
+    match unfoldProp env propExpr with
+    | .unary .always inner =>
+      match unfoldProp env inner with
+      | .binary .implies pExpr rhs =>
+        match unfoldProp env rhs with
+        | .unary .always qExpr =>
+          let pVals ← evalStatePredAll env graph pExpr
+          let qVals ← evalStatePredAll env graph qExpr
+          -- 2-phase BFS over `(u, triggered)` encoded as `2 * u + (0|1)`
+          let n2 := 2 * n
+          let mut visited : Array Bool := Array.replicate n2 false
+          let mut parent : Array Int := Array.replicate n2 (-1)
+          let mut parentAct : Array (Option String) := Array.replicate n2 none
+          let mut queue : Array Nat := #[]
+          for u in graph.inits do
+            let trig := pVals.getD u false
+            let id := 2 * u + (if trig then 1 else 0)
+            if trig && !(qVals.getD u false) then
+              return some (propName, #[(none, u)])
+            if !visited[id]! then
+              visited := visited.set! id true
+              queue := queue.push id
+          let mut qHead : Nat := 0
+          while qHead < queue.size do
+            let cur := queue[qHead]!
+            qHead := qHead + 1
+            let u := cur / 2
+            let trig := cur % 2 == 1
+            for (v, actName) in graph.edges[u]! do
+              let nextTrig := trig || pVals.getD v false
+              let nextId := 2 * v + (if nextTrig then 1 else 0)
+              if nextTrig && !(qVals.getD v false) then
+                -- Reconstruct shortest finite safety trace `init -> ... -> u -> v`!
+                let mut rev : Array (Option String × Nat) := #[(some actName, v)]
+                let mut node : Int := Int.ofNat cur
+                while node ≥ 0 do
+                  let ni := node.toNat
+                  rev := rev.push (parentAct[ni]!, ni / 2)
+                  node := parent[ni]!
+                return some (propName, rev.reverse)
+              if !visited[nextId]! then
+                visited := visited.set! nextId true
+                parent := parent.set! nextId (Int.ofNat cur)
+                parentAct := parentAct.set! nextId (some actName)
+                queue := queue.push nextId
+        | _ => pure ()
+      | _ => pure ()
+    | _ => pure ()
+  return none
+
 /-- Check a single temporal liveness property `(propName, propExpr)` on the complete
     `StateGraph` under the specification's `fairness` clauses. -/
 def checkOneLivenessProperty (env : EvalEnv) (graph : StateGraph)
@@ -678,8 +965,11 @@ def checkOneLivenessProperty (env : EvalEnv) (graph : StateGraph)
   | .unary .always inner =>
     match unfoldProp env inner with
     | .unary .eventually p =>
-      if exprLevel env p ≤ 1 then
+      let lvl := exprLevel env p
+      if lvl ≤ 1 then
         return ← checkAlwaysEventually env graph fairness propName p
+      else if lvl == 2 then
+        return ← checkAlwaysEventuallyAction env graph fairness propName p
       else
         checkGeneralTableau env graph fairness propName e
     | .binary .implies p rhs =>
@@ -699,17 +989,25 @@ def checkOneLivenessProperty (env : EvalEnv) (graph : StateGraph)
   | _ => checkGeneralTableau env graph fairness propName e
 
 /-- Check all temporal liveness properties on the complete explored `StateGraph`,
-    returning all violations (or stopping at the first if `stopOnFirst == true`). -/
+    honoring `fairnessClauses` AND any extra temporal hypotheses (`specHyps`) from `SPECIFICATION`. -/
 def checkTemporalProperties (env : EvalEnv) (graph : StateGraph)
     (fairnessClauses : Array FairnessClause)
     (livenessProps : Array (String × Expr))
-    (stopOnFirst : Bool := true) : EvalM (Array LivenessViolation) := do
+    (stopOnFirst : Bool := true)
+    (specHyps : Array Expr := #[]) : EvalM (Array LivenessViolation) := do
   if livenessProps.isEmpty || graph.states.isEmpty then
     return #[]
   let compiledFairness ← compileFairnessClauses env graph fairnessClauses
+  let hypExpr? : Option Expr :=
+    if specHyps.isEmpty then none
+    else if specHyps.size == 1 then some specHyps[0]!
+    else some (.conj specHyps false)
   let mut violations : Array LivenessViolation := #[]
   for (name, expr) in livenessProps do
-    match ← checkOneLivenessProperty env graph compiledFairness name expr with
+    let effectiveExpr := match hypExpr? with
+      | none => expr
+      | some h => .binary .implies h expr
+    match ← checkOneLivenessProperty env graph compiledFairness name effectiveExpr with
     | some viol =>
       violations := violations.push viol
       if stopOnFirst then return violations

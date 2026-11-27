@@ -318,32 +318,191 @@ private def evalAlias? (env : EvalEnv) (state : Array TlaValue) : Option TlaValu
     | .error _ => none
 
 -- ============================================================================
--- 4. Assumptions, Invariants, Constraints & Postconditions Helpers
+-- 4. Config Validation, Assumptions, Invariants, Constraints & Postconditions
 -- ============================================================================
 
+/-- Validate existence and arity (0-arity) of every operator named in `.cfg` before search.
+    Matches TLC's `SpecProcessor` config-error checks (exit 151). -/
+private def validateConfigOps (env : EvalEnv) (extraPost? : Option String) : EvalM Unit := do
+  let checkStrictOp (kind name : String) : EvalM Unit := do
+    if let some cv := env.constants.get? name then
+      return ← evalErr s!"The value of {name} is equal to {TlaValue.formatValue cv}" .configError
+    let resolved := env.opOverrides.getD name name
+    match env.opDefs.get? resolved with
+    | some od =>
+      if !od.params.isEmpty then
+        return ← evalErr s!"TLC requires {kind} not to take any argument, but one was given: {name}" .configError
+    | none =>
+      return ← evalErr s!"Configuration {kind} operator '{name}' is not defined." .configError
+  let checkPredOrValOp (kind name : String) (allowVar : Bool := true) : EvalM Unit := do
+    let resolved := env.opOverrides.getD name name
+    match env.opDefs.get? resolved with
+    | some od =>
+      if !od.params.isEmpty then
+        return ← evalErr s!"TLC requires {kind} not to take any argument, but one was given: {name}" .configError
+    | none =>
+      if env.constants.contains resolved then
+        pure ()
+      else if allowVar && env.varIndex.contains resolved then
+        pure ()
+      else if stdOpArity? resolved == some 0 || resolved.contains '!' || resolved == "TRUE" || resolved == "FALSE" then
+        pure ()
+      else
+        return ← evalErr s!"Configuration {kind} operator '{name}' is not defined." .configError
+  if let some sn := env.config.specification then checkStrictOp "specification" sn
+  if let some n := env.config.init then checkStrictOp "init" n
+  if let some n := env.config.next then checkStrictOp "next" n
+  for n in env.config.invariants do checkPredOrValOp "invariant" n true
+  for n in env.config.properties do checkPredOrValOp "property" n true
+  for n in env.config.constraints do checkPredOrValOp "constraint" n true
+  for n in env.config.actionConstraints do checkPredOrValOp "action constraint" n true
+  if let some n := env.config.view then checkPredOrValOp "view" n true
+  if let some n := env.config.symmetry then checkPredOrValOp "symmetry" n false
+  if let some n := env.config.alias then checkPredOrValOp "alias" n true
+  for n in env.config.postconditions do checkPredOrValOp "postcondition" n false
+  if let some n := extraPost? then checkPredOrValOp "postcondition" n false
+  for n in env.config.possible do checkPredOrValOp "possible" n true
+
+/-- Check all module `ASSUME` / `AXIOM` declarations.
+    Per TLC semantics, BOTH false assumptions AND runtime/Assert errors while evaluating
+    an `ASSUME` report an assumption violation (exit 10, `2105:1`)! -/
 private def checkAssumptions (env : EvalEnv) (rt : TlcRuntime) :
     EvalM (Option String × TlcRuntime) := do
   let mut curRt := rt
   for i in [:env.assumptions.size] do
     let assm := env.assumptions[i]!
-    let (v, rt') ← evalConstExpr env assm.expr curRt
-    curRt := rt'
-    if !(← TlaValue.asBool v) then
-      let name := assm.name.getD s!"ASSUME #{i + 1}"
-      return (some name, curRt)
+    let name := assm.name.getD s!"ASSUME #{i + 1}"
+    match evalConstExpr env assm.expr curRt with
+    | .ok (v, rt') =>
+      curRt := rt'
+      match TlaValue.asBool v with
+      | .ok true => pure ()
+      | .ok false => return (some name, curRt)
+      | .error e => return (some s!"{name}: {e.message}", curRt)
+    | .error e =>
+      return (some s!"{name}: {e.message}", curRt)
   return (none, curRt)
 
+/-- Check `POSTCONDITION`s. Per TLC semantics, runtime/level errors (e.g. primed vars or
+    undefined state vars in `POSTCONDITION`) exit 10 (`postconditionViolated`). -/
 private def checkPostconditions (env : EvalEnv) (extra? : Option String) (rt : TlcRuntime) :
     EvalM (Option String × TlcRuntime) := do
   let mut names := env.config.postconditions
   if let some ep := extra? then names := names.push ep
   let mut curRt := rt
   for name in names do
-    let (v, rt') ← evalConstExpr env (.ident name) curRt
-    curRt := rt'
-    if !(← TlaValue.asBool v) then
+    match evalConstExpr env (.ident name) curRt with
+    | .ok (v, rt') =>
+      curRt := rt'
+      match TlaValue.asBool v with
+      | .ok true => pure ()
+      | .ok false => return (some name, curRt)
+      | .error _ => return (some name, curRt)
+    | .error _ =>
       return (some name, curRt)
   return (none, curRt)
+
+/-- Convert a simple constant `TlaValue` back into an AST expression (for grounding `\E` action labels),
+    registering any `.modelVal` atoms into a synthetic constant table so they evaluate cleanly! -/
+private partial def valToConstExpr? (v : TlaValue) (mvConsts : Std.HashMap String TlaValue) :
+    Option (Expr × Std.HashMap String TlaValue) :=
+  match v with
+  | .int n => some (.intLit n, mvConsts)
+  | .str s => some (.strLit s, mvConsts)
+  | .bool b => some (.boolLit b, mvConsts)
+  | .modelVal m =>
+    let syn := s!"__tla_dot_mv_{m}"
+    some (.ident syn, mvConsts.insert syn (.modelVal m))
+  | .set elems => Id.run do
+    let mut es : Array Expr := Array.mkEmpty elems.size
+    let mut mvc := mvConsts
+    for el in elems do
+      match valToConstExpr? el mvc with
+      | some (e, mvc') => es := es.push e; mvc := mvc'
+      | none => return none
+    return some (.setEnum es, mvc)
+  | .tuple elems => Id.run do
+    let mut es : Array Expr := Array.mkEmpty elems.size
+    let mut mvc := mvConsts
+    for el in elems do
+      match valToConstExpr? el mvc with
+      | some (e, mvc') => es := es.push e; mvc := mvc'
+      | none => return none
+    return some (.tuple es, mvc)
+  | _ => none
+
+/-- Ground constant-domain `\E` action disjuncts for `-dump dot,actionlabels` so edge labels
+    include parameter bindings (`RMPrepare(r1)`, `RMPrepare(r2)`), matching TLC verbatim!
+    Returns `(envWithModelConsts, groundedActions)`. -/
+private def groundActionsForDot (env : EvalEnv) (actions : Array ActionDisjunct) :
+    EvalEnv × Array ActionDisjunct := Id.run do
+  let rec expandOne (baseName : String) (e : Expr) (vals : Array TlaValue)
+      (mvc : Std.HashMap String TlaValue) (acc : Array ActionDisjunct) :
+      Std.HashMap String TlaValue × Array ActionDisjunct :=
+    match e with
+    | .existsExpr bounds body =>
+      let rec goBounds (bi : Nat) (sMap : Std.HashMap String Expr) (curVals : Array TlaValue)
+          (curMvc : Std.HashMap String TlaValue) (curAcc : Array ActionDisjunct) :
+          Option (Std.HashMap String TlaValue × Array ActionDisjunct) := do
+        if curAcc.size > 256 then none
+        if h : bi < bounds.size then
+          let bd := bounds[bi]
+          match bd.pattern with
+          | .var vName =>
+            let domExpr := if sMap.isEmpty then bd.domain else substExpr sMap bd.domain
+            let (domVal, _) ← (evalConstExpr env domExpr).toOption
+            let elems ← (TlaValue.toSetArray domVal 64).toOption
+            if elems.size > 64 then none
+            let mut a := curAcc
+            let mut m := curMvc
+            for el in elems do
+              let (elExpr, m') ← valToConstExpr? el m
+              let (m2, a2) ← goBounds (bi + 1) (sMap.insert vName elExpr) (curVals.push el) m' a
+              m := m2; a := a2
+            return (m, a)
+          | .tuple _ => none
+        else
+          let body' := if sMap.isEmpty then body else substExpr sMap body
+          let lbl :=
+            if curVals.isEmpty then baseName
+            else s!"{baseName}({", ".intercalate (curVals.map TlaValue.formatValue).toList})"
+          return (curMvc, curAcc.push { name := lbl, expr := body', index := curAcc.size })
+      match goBounds 0 {} vals mvc acc with
+      | some (mvc', expanded) => (mvc', expanded)
+      | none => (mvc, acc.push { name := baseName, expr := e, index := acc.size })
+    | _ =>
+      (mvc, acc.push { name := baseName, expr := e, index := acc.size })
+  let mut out : Array ActionDisjunct := Array.mkEmpty actions.size
+  let mut mvc : Std.HashMap String TlaValue := {}
+  for act in actions do
+    let (mvc', out') := expandOne act.name act.expr #[] mvc out
+    mvc := mvc'; out := out'
+  let env' := mvc.fold (init := env) fun e k v => { e with constants := e.constants.insert k v }
+  return (env', out)
+
+/-- Detect `\cdot` (action composition) inside an action property expression
+    (rejected by default TLC as unsupported eval-error, exit 75). -/
+private partial def exprHasCompose (env : EvalEnv) (e : Expr) (vis : Std.HashSet String := {})
+    (fuel : Nat := 24) : Bool :=
+  if fuel == 0 then false
+  else
+    match e with
+    | .binary .compose _ _ => true
+    | .binary _ l r => exprHasCompose env l vis (fuel - 1) || exprHasCompose env r vis (fuel - 1)
+    | .unary _ a => exprHasCompose env a vis (fuel - 1)
+    | .boxAction a _ | .angleAction a _ => exprHasCompose env a vis (fuel - 1)
+    | .conj xs _ | .disj xs _ => xs.any (exprHasCompose env · vis (fuel - 1))
+    | .ite c t el => exprHasCompose env c vis (fuel - 1) || exprHasCompose env t vis (fuel - 1) || exprHasCompose env el vis (fuel - 1)
+    | .letIn defs body =>
+      defs.any (fun d => match d with | .opDef od => exprHasCompose env od.body vis (fuel - 1) | _ => false) ||
+      exprHasCompose env body vis (fuel - 1)
+    | .label _ _ b => exprHasCompose env b vis (fuel - 1)
+    | .ident name =>
+      if vis.contains name then false
+      else match lookupZeroArityOp env name with
+        | some od => exprHasCompose env od.body (vis.insert name) (fuel - 1)
+        | none => false
+    | _ => false
 
 private def evalConstraints (env : EvalEnv) (state : Array TlaValue) (rt : TlcRuntime) :
     EvalM (Bool × TlcRuntime) := do
@@ -425,12 +584,16 @@ private def reconstructBfsTrace (env : EvalEnv) (concreteStates : Array (Array T
     `CHECK_DEADLOCK`, `-continue`, `-invlevel`, `POSTCONDITION`, and optional `StateGraph` capture. -/
 private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
     (initExpr nextExpr : Expr) (fairness : Array FairnessClause)
+    (specHyps : Array Expr)
     (classified : ClassifiedProperties) (allInvs : Array (String × Expr))
     (symGroup? : Option (Array ModelPerm)) (rt0 : TlcRuntime) : CheckResult := Id.run do
-  let actions := splitNextActions env nextExpr
+  let rawActions := splitNextActions env nextExpr
+  let (nextEnv, actions) := if cfg.recordGraph then groundActionsForDot env rawActions else (env, rawActions)
   let actionNames := actions.map (·.name)
   let doDeadlock := cfg.checkDeadlock && env.config.checkDeadlock
-  let needGraph := cfg.recordGraph || (cfg.checkLiveness && !classified.liveness.isEmpty)
+  let needGraph := cfg.recordGraph ||
+    !classified.safetyTemporal.isEmpty ||
+    (cfg.checkLiveness && !classified.liveness.isEmpty)
   let mut rt := rt0
   let mut seen : ExactStateTable (Array TlaValue) := ExactStateTable.empty 12
   let mut concreteStates : Array (Array TlaValue) := #[]
@@ -438,6 +601,7 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
   let mut depths : Array Nat := #[]
   let mut graphInits : Array Nat := #[]
   let mut graphEdges : Array (Array (Nat × String)) := #[]
+  let mut graphEdgeNexts : Array (Array (Array TlaValue)) := #[]
   let mut queue : Array Nat := #[]
   let mut generated : Nat := 0
   let mut initGen : Nat := 0
@@ -446,6 +610,10 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
   let mut firstStatus : CheckStatus := .ok
   let mut firstViol? : Option ViolationInfo := none
   let mut extraViols : Array ViolationInfo := #[]
+
+  let mkGraph? (cs : Array (Array TlaValue)) (gi : Array Nat)
+      (ge : Array (Array (Nat × String))) (gn : Array (Array (Array TlaValue))) : Option StateGraph :=
+    if needGraph then some { states := cs, inits := gi, edges := ge, edgeNextStates := gn } else none
 
   let recordViolation (status : CheckStatus) (vi : ViolationInfo)
       (fSt : CheckStatus) (fV? : Option ViolationInfo) (exVs : Array ViolationInfo) :
@@ -467,6 +635,7 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
     let st := normalizeState rawSt rt.maxSetSize
     generated := generated + 1
     initGen := initGen + 1
+    maxDepth := max maxDepth 1
     rt := { rt with level := 1, generated := generated, initialStates := initGen }
     let isInModel ←
       match evalConstraints env st rt with
@@ -561,6 +730,7 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
         if needGraph then
           graphInits := graphInits.push idx
           graphEdges := graphEdges.push #[]
+          graphEdgeNexts := graphEdgeNexts.push #[]
 
   -- 2. Main BFS loop
   let mut qHead : Nat := 0
@@ -582,13 +752,14 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
                  queuedStates := queue.size - qHead, initialGenerated := initGen,
                  initialDistinct := initDist, depth := maxDepth, prints := rt.prints }
     let succs ←
-      match evalNext env actions curSt rt with
+      match evalNext nextEnv actions curSt rt with
       | .ok (ss, rt') => rt := rt'; ss
       | .error e =>
         return { status := mapErrorToStatus e, generatedStates := generated,
                  distinctStates := seen.size, queuedStates := queue.size - qHead,
                  initialGenerated := initGen, initialDistinct := initDist,
-                 depth := maxDepth, prints := rt.prints }
+                 depth := maxDepth, prints := rt.prints,
+                 graph? := mkGraph? concreteStates graphInits graphEdges graphEdgeNexts }
     if doDeadlock && succs.isEmpty then
       let trace := reconstructBfsTrace env concreteStates traceLog actionNames u none
       let vi : ViolationInfo := { name := "Deadlock", trace }
@@ -599,8 +770,10 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
         return { status := .deadlock, violation := some vi,
                  generatedStates := generated, distinctStates := seen.size,
                  queuedStates := queue.size - qHead, initialGenerated := initGen,
-                 initialDistinct := initDist, depth := maxDepth, prints := rt.prints }
+                 initialDistinct := initDist, depth := maxDepth, prints := rt.prints,
+                 graph? := mkGraph? concreteStates graphInits graphEdges graphEdgeNexts }
     let mut uEdges : Array (Nat × String) := #[]
+    let mut uEdgeNexts : Array (Array TlaValue) := #[]
     for succ in succs do
       generated := generated + 1
       let nextSt := normalizeState succ.state rt.maxSetSize
@@ -610,19 +783,25 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
         match evalConstraints env nextSt rt with
         | .ok (b, rt') => rt := rt'; b
         | .error e =>
+          let ge := if needGraph then graphEdges.set! u uEdges else graphEdges
+          let gn := if needGraph then graphEdgeNexts.set! u uEdgeNexts else graphEdgeNexts
           return { status := mapErrorToStatus e, generatedStates := generated,
                    distinctStates := seen.size, queuedStates := queue.size - qHead,
                    initialGenerated := initGen, initialDistinct := initDist,
-                   depth := maxDepth, prints := rt.prints }
+                   depth := maxDepth, prints := rt.prints,
+                   graph? := mkGraph? concreteStates graphInits ge gn }
       let actOk ←
         if stOk then
           match evalActionConstraints env curSt nextSt rt with
           | .ok (b, rt') => rt := rt'; b
           | .error e =>
+            let ge := if needGraph then graphEdges.set! u uEdges else graphEdges
+            let gn := if needGraph then graphEdgeNexts.set! u uEdgeNexts else graphEdgeNexts
             return { status := mapErrorToStatus e, generatedStates := generated,
                      distinctStates := seen.size, queuedStates := queue.size - qHead,
                      initialGenerated := initGen, initialDistinct := initDist,
-                     depth := maxDepth, prints := rt.prints }
+                     depth := maxDepth, prints := rt.prints,
+                     graph? := mkGraph? concreteStates graphInits ge gn }
         else false
       let isInModel := stOk && actOk
       let mut key := nextSt
@@ -631,10 +810,13 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
         match computeStateKey env symGroup? nextSt rt with
         | .ok (k, rt') => key := k; rt := rt'
         | .error e =>
+          let ge := if needGraph then graphEdges.set! u uEdges else graphEdges
+          let gn := if needGraph then graphEdgeNexts.set! u uEdgeNexts else graphEdgeNexts
           return { status := mapErrorToStatus e, generatedStates := generated,
                    distinctStates := seen.size, queuedStates := queue.size - qHead,
                    initialGenerated := initGen, initialDistinct := initDist,
-                   depth := maxDepth, prints := rt.prints }
+                   depth := maxDepth, prints := rt.prints,
+                   graph? := mkGraph? concreteStates graphInits ge gn }
         existing? := seen.findIdx? stateArrayEq (hashState key) key
       let isSeen := existing?.isSome
       let isNew := isInModel && !isSeen
@@ -650,28 +832,57 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
               let (s', v', ex') := recordViolation (.invariantViolated bName false) vi firstStatus firstViol? extraViols
               firstStatus := s'; firstViol? := v'; extraViols := ex'
           | .error e =>
+            -- Include the failing successor node & edge in partial `-dump dot` (matches TLC `TypeGuard#call3`)!
+            let (csErr, geErr, gnErr) :=
+              if needGraph && isNew then
+                let newId := concreteStates.size
+                let cs' := concreteStates.push nextSt
+                let uE' := (uEdges.push (newId, succ.actionName)).push (newId, succ.actionName)
+                let uN' := (uEdgeNexts.push nextSt).push nextSt
+                (cs', (graphEdges.push #[]).set! u uE', (graphEdgeNexts.push #[]).set! u uN')
+              else
+                (concreteStates,
+                 if needGraph then graphEdges.set! u uEdges else graphEdges,
+                 if needGraph then graphEdgeNexts.set! u uEdgeNexts else graphEdgeNexts)
             return { status := mapErrorToStatus e, generatedStates := generated,
                      distinctStates := seen.size, queuedStates := queue.size - qHead,
                      initialGenerated := initGen, initialDistinct := initDist,
-                     depth := maxDepth, prints := rt.prints }
+                     depth := maxDepth, prints := rt.prints,
+                     graph? := mkGraph? csErr graphInits geErr gnErr }
         else
           match findViolatedInvariant env allInvs nextSt rt with
           | .ok (some invName, rt') =>
             rt := rt'
             let trace := reconstructBfsTrace env concreteStates traceLog actionNames u (some (succ.actionName, nextSt))
             let vi : ViolationInfo := { name := invName, trace }
+            let ge := if needGraph then graphEdges.set! u uEdges else graphEdges
+            let gn := if needGraph then graphEdgeNexts.set! u uEdgeNexts else graphEdgeNexts
             return { status := .invariantViolated invName false, violation := some vi,
                      generatedStates := generated,
                      distinctStates := seen.size + (if isNew then 1 else 0),
                      queuedStates := queue.size - qHead, initialGenerated := initGen,
                      initialDistinct := initDist, depth := max maxDepth nextDepth,
-                     prints := rt.prints }
+                     prints := rt.prints,
+                     graph? := mkGraph? concreteStates graphInits ge gn }
           | .ok (none, rt') => rt := rt'
           | .error e =>
+            -- Include the failing successor node & edge in partial `-dump dot` (matches TLC `TypeGuard#call3`)!
+            let (csErr, geErr, gnErr) :=
+              if needGraph && isNew then
+                let newId := concreteStates.size
+                let cs' := concreteStates.push nextSt
+                let uE' := (uEdges.push (newId, succ.actionName)).push (newId, succ.actionName)
+                let uN' := (uEdgeNexts.push nextSt).push nextSt
+                (cs', (graphEdges.push #[]).set! u uE', (graphEdgeNexts.push #[]).set! u uN')
+              else
+                (concreteStates,
+                 if needGraph then graphEdges.set! u uEdges else graphEdges,
+                 if needGraph then graphEdgeNexts.set! u uEdgeNexts else graphEdgeNexts)
             return { status := mapErrorToStatus e, generatedStates := generated,
                      distinctStates := seen.size, queuedStates := queue.size - qHead,
                      initialGenerated := initGen, initialDistinct := initDist,
-                     depth := maxDepth, prints := rt.prints }
+                     depth := maxDepth, prints := rt.prints,
+                     graph? := mkGraph? csErr graphInits geErr gnErr }
       -- Check action properties (`[][A]_v`) on EVERY transition!
       if !classified.actionProps.isEmpty then
         match findViolatedActionProp env classified.actionProps curSt nextSt rt with
@@ -683,18 +894,24 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
             let (s', v', ex') := recordViolation (.actionPropViolated propName) vi firstStatus firstViol? extraViols
             firstStatus := s'; firstViol? := v'; extraViols := ex'
           else
+            let ge := if needGraph then graphEdges.set! u uEdges else graphEdges
+            let gn := if needGraph then graphEdgeNexts.set! u uEdgeNexts else graphEdgeNexts
             return { status := .actionPropViolated propName, violation := some vi,
                      generatedStates := generated,
                      distinctStates := seen.size + (if isNew then 1 else 0),
                      queuedStates := queue.size - qHead, initialGenerated := initGen,
                      initialDistinct := initDist, depth := max maxDepth nextDepth,
-                     prints := rt.prints }
+                     prints := rt.prints,
+                     graph? := mkGraph? concreteStates graphInits ge gn }
         | .ok (none, rt') => rt := rt'
         | .error e =>
+          let ge := if needGraph then graphEdges.set! u uEdges else graphEdges
+          let gn := if needGraph then graphEdgeNexts.set! u uEdgeNexts else graphEdgeNexts
           return { status := mapErrorToStatus e, generatedStates := generated,
                    distinctStates := seen.size, queuedStates := queue.size - qHead,
                    initialGenerated := initGen, initialDistinct := initDist,
-                   depth := maxDepth, prints := rt.prints }
+                   depth := maxDepth, prints := rt.prints,
+                   graph? := mkGraph? concreteStates graphInits ge gn }
       if isNew then
         let overCap : Bool := match cfg.maxStates with | some cap => decide (seen.size ≥ cap) | none => false
         if overCap then
@@ -709,23 +926,45 @@ private def runGeneralBfs (env : EvalEnv) (cfg : CheckConfig)
           queue := queue.push newIdx
           if needGraph then
             graphEdges := graphEdges.push #[]
+            graphEdgeNexts := graphEdgeNexts.push #[]
             uEdges := uEdges.push (newIdx, succ.actionName)
+            uEdgeNexts := uEdgeNexts.push nextSt
       else if isInModel && needGraph then
         if let some targetIdx := existing? then
           uEdges := uEdges.push (targetIdx, succ.actionName)
+          uEdgeNexts := uEdgeNexts.push nextSt
     if needGraph then
       graphEdges := graphEdges.set! u uEdges
+      graphEdgeNexts := graphEdgeNexts.set! u uEdgeNexts
     if hitLimit then break
 
-  let graph? : Option StateGraph :=
-    if needGraph then
-      some { states := concreteStates, inits := graphInits, edges := graphEdges }
-    else none
+  let graph? : Option StateGraph := mkGraph? concreteStates graphInits graphEdges graphEdgeNexts
 
-  -- 3. Temporal / liveness checking on complete behavior graph
+  -- 3a. Safety-like temporal properties `[](P => []Q)` (checked even under `-lncheck off`, exit 12!)
+  if !hitLimit && !classified.safetyTemporal.isEmpty && firstStatus == .ok then
+    if let some g := graph? then
+      match checkSafetyTemporal env g classified.safetyTemporal with
+      | .error e =>
+        return { status := mapErrorToStatus e, generatedStates := generated,
+                 distinctStates := seen.size, queuedStates := 0,
+                 initialGenerated := initGen, initialDistinct := initDist,
+                 depth := maxDepth, prints := rt.prints, graph? }
+      | .ok (some (propName, steps)) =>
+        let trace := steps.map fun (act?, sIdx) =>
+          let st := g.states[sIdx]!
+          { actionName := act?, state := st, aliasVal := evalAlias? env st }
+        let vi : ViolationInfo := { name := propName, trace }
+        return { status := .invariantViolated propName false, violation := some vi,
+                 generatedStates := generated, distinctStates := seen.size,
+                 queuedStates := 0, initialGenerated := initGen,
+                 initialDistinct := initDist, depth := maxDepth,
+                 prints := rt.prints, graph? }
+      | .ok none => pure ()
+
+  -- 3b. Temporal / liveness checking on complete behavior graph
   if !hitLimit && cfg.checkLiveness && !classified.liveness.isEmpty && firstStatus == .ok then
     if let some g := graph? then
-      match checkTemporalProperties env g fairness classified.liveness (!cfg.continueOnError) with
+      match checkTemporalProperties env g fairness classified.liveness (!cfg.continueOnError) specHyps with
       | .error e =>
         return { status := mapErrorToStatus e, generatedStates := generated,
                  distinctStates := seen.size, queuedStates := 0,
@@ -915,10 +1154,12 @@ private def runDfid (env : EvalEnv) (cfg : CheckConfig) (maxDfidDepth : Nat)
 -- ============================================================================
 
 private def runSimulation (env : EvalEnv) (cfg : CheckConfig)
-    (initExpr nextExpr : Expr) (classified : ClassifiedProperties)
+    (initExpr nextExpr : Expr) (fairness : Array FairnessClause) (specHyps : Array Expr)
+    (classified : ClassifiedProperties)
     (allInvs : Array (String × Expr)) (rt0 : TlcRuntime) : CheckResult := Id.run do
   let actions := splitNextActions env nextExpr
   let doDeadlock := cfg.checkDeadlock && env.config.checkDeadlock
+  let checkSimLive := cfg.checkLiveness && !classified.liveness.isEmpty
   let mut rt := { rt0 with rngState := javaRandomInit (cfg.seed + cfg.aril) }
   let initStates ←
     match evalInit env initExpr rt with
@@ -933,10 +1174,14 @@ private def runSimulation (env : EvalEnv) (cfg : CheckConfig)
   for _ in [:numTraces] do
     let (initIdx, rng1) := javaRandomNextInt rt.rngState initStates.size
     rt := { rt with rngState := rng1 }
-    let mut curSt := initStates[initIdx]!
+    let mut curSt := normalizeState initStates[initIdx]! rt.maxSetSize
     generated := generated + 1
     maxDepth := max maxDepth 1
     let mut trace : Array TraceStep := #[{ actionName := none, state := curSt, aliasVal := evalAlias? env curSt }]
+    let mut traceStates : Array (Array TlaValue) := #[curSt]
+    let mut traceEdges : Array (Array (Nat × String)) := #[#[]]
+    let mut traceEdgeNexts : Array (Array (Array TlaValue)) := #[#[]]
+    let mut curNodeId : Nat := 0
     match findViolatedInvariant env allInvs curSt rt with
     | .ok (some invName, rt') =>
       rt := rt'
@@ -976,11 +1221,12 @@ private def runSimulation (env : EvalEnv) (cfg : CheckConfig)
       let (pickIdx, rng2) := javaRandomNextInt rt.rngState validSuccs.size
       rt := { rt with rngState := rng2 }
       let chosen := validSuccs[pickIdx]!
+      let nextSt := normalizeState chosen.state rt.maxSetSize
       generated := generated + 1
       let d := step + 1
       maxDepth := max maxDepth d
-      trace := trace.push { actionName := some chosen.actionName, state := chosen.state, aliasVal := evalAlias? env chosen.state }
-      match findViolatedInvariant env allInvs chosen.state rt with
+      trace := trace.push { actionName := some chosen.actionName, state := nextSt, aliasVal := evalAlias? env nextSt }
+      match findViolatedInvariant env allInvs nextSt rt with
       | .ok (some invName, rt') =>
         rt := rt'
         return { status := .invariantViolated invName false,
@@ -990,7 +1236,7 @@ private def runSimulation (env : EvalEnv) (cfg : CheckConfig)
       | .ok (none, rt') => rt := rt'
       | .error e => return { status := mapErrorToStatus e, generatedStates := generated, prints := rt.prints }
       if !classified.actionProps.isEmpty then
-        match findViolatedActionProp env classified.actionProps curSt chosen.state rt with
+        match findViolatedActionProp env classified.actionProps curSt nextSt rt with
         | .ok (some pName, rt') =>
           rt := rt'
           return { status := .actionPropViolated pName,
@@ -998,8 +1244,45 @@ private def runSimulation (env : EvalEnv) (cfg : CheckConfig)
                    generatedStates := generated, distinctStates := generated,
                    depth := maxDepth, prints := rt.prints }
         | .ok (none, rt') => rt := rt'
-        | .error e => return { status := mapErrorToStatus e, generatedStates := generated, prints := rt.prints }
-      curSt := chosen.state
+        | .error _ =>
+          -- Per TLC SimulationWorker: eval error in an implied action reports action-property failure (exit 13)!
+          let pName := classified.actionProps[0]!.1
+          return { status := .actionPropViolated pName,
+                   violation := some { name := pName, trace },
+                   generatedStates := generated, distinctStates := generated,
+                   depth := maxDepth, prints := rt.prints }
+      if checkSimLive then
+        match traceStates.findIdx? (fun s => stateArrayEq s nextSt) with
+        | some prevIdx =>
+          traceEdges := traceEdges.set! curNodeId ((traceEdges[curNodeId]!).push (prevIdx, chosen.actionName))
+          traceEdgeNexts := traceEdgeNexts.set! curNodeId ((traceEdgeNexts[curNodeId]!).push nextSt)
+          curNodeId := prevIdx
+        | none =>
+          let newId := traceStates.size
+          traceStates := traceStates.push nextSt
+          traceEdges := traceEdges.push #[]
+          traceEdgeNexts := traceEdgeNexts.push #[]
+          traceEdges := traceEdges.set! curNodeId ((traceEdges[curNodeId]!).push (newId, chosen.actionName))
+          traceEdgeNexts := traceEdgeNexts.set! curNodeId ((traceEdgeNexts[curNodeId]!).push nextSt)
+          curNodeId := newId
+      curSt := nextSt
+    -- After completing a simulated trace, check temporal liveness over the trace behavior graph (TLC LiveCheck1)!
+    if checkSimLive then
+      let sg : StateGraph := { states := traceStates, inits := #[0], edges := traceEdges, edgeNextStates := traceEdgeNexts }
+      match checkTemporalProperties env sg fairness classified.liveness true specHyps with
+      | .ok viols =>
+        if !viols.isEmpty then
+          let names := viols.map (·.propName)
+          let v0 := viols[0]!
+          let ltrace := v0.steps.map fun (act?, sIdx) =>
+            let st := sg.states[sIdx]!
+            { actionName := act?, state := st, aliasVal := evalAlias? env st }
+          let vi : ViolationInfo := { name := v0.propName, trace := ltrace, loopStart := some v0.loopStart, stutters := v0.stutters }
+          return { status := .livenessViolated names, violation := some vi,
+                   generatedStates := generated, distinctStates := generated,
+                   initialGenerated := initStates.size, initialDistinct := initStates.size,
+                   depth := maxDepth, prints := rt.prints }
+      | .error _ => pure ()
   return { status := .ok, generatedStates := generated, distinctStates := generated,
            initialGenerated := initStates.size, initialDistinct := initStates.size,
            depth := maxDepth, prints := rt.prints }
@@ -1021,22 +1304,74 @@ def checkModel (env : EvalEnv) (cfg : CheckConfig := {}) : IO CheckResult := do
     modelRanks := env.modelRanks
     rngState := javaRandomInit (cfg.seed + cfg.aril)
   }
-  -- 1. Check module `ASSUME` / `AXIOM` declarations first
+  -- 0. Pre-search `.cfg` operator existence & arity validation (exit 151 on config error)
+  match validateConfigOps env cfg.extraPostCondition with
+  | .error e => return { status := mapErrorToStatus e, prints := rt0.prints }
+  | .ok () => pure ()
+
+  -- 1. Check module `ASSUME` / `AXIOM` declarations first (eval/Assert errors → exit 10!)
   let mut rt := rt0
   match checkAssumptions env rt with
-  | .error e => return { status := mapErrorToStatus e, prints := rt.prints }
+  | .error e => return { status := .assumptionViolated e.message, prints := rt.prints }
   | .ok (some badAssm, rt') =>
     return { status := .assumptionViolated badAssm, prints := rt'.prints }
   | .ok (none, rt') => rt := rt'
 
-  -- 2. Resolve Init / Next / Fairness from `.cfg`
-  let (initExpr, nextExpr, _, fairness) ←
-    match resolveInitNext env with
-    | .ok x => pure x
-    | .error e => return { status := mapErrorToStatus e, prints := rt.prints }
+  -- 1b. Allow `ASSUME`-only / empty-`.cfg` specs (no `SPECIFICATION`, `INIT`, or `NEXT`)!
+  if env.config.specification.isNone && env.config.init.isNone && env.config.next.isNone then
+    match checkPostconditions env cfg.extraPostCondition rt with
+    | .ok (some pName, rt') =>
+      return { status := .postconditionViolated pName, generatedStates := 0,
+               distinctStates := 0, depth := 0, prints := rt'.prints }
+    | .ok (none, rt') =>
+      return { status := .ok, generatedStates := 0, distinctStates := 0,
+               initialGenerated := 0, initialDistinct := 0, depth := 0, prints := rt'.prints }
+    | .error _ =>
+      return { status := .postconditionViolated "POSTCONDITION", generatedStates := 0,
+               distinctStates := 0, depth := 0, prints := rt.prints }
 
-  -- 3. Classify `.cfg` `PROPERTY` items and assemble all invariants
+  -- 2. Resolve Init / Next / Fairness / Temporal Hypotheses from `.cfg`
+  let (initExpr, nextExpr, _, fairness, specHyps) ←
+    match env.config.specification with
+    | some specName =>
+      match extractFullSpec env specName with
+      | .ok full => pure (full.initExpr, full.nextExpr, full.subscriptExpr, full.fairness, full.hypotheses)
+      | .error e => return { status := mapErrorToStatus e, prints := rt.prints }
+    | none =>
+      match env.config.init, env.config.next with
+      | some initN, some nextN => pure (.ident initN, .ident nextN, none, #[], #[])
+      | some initN, none => pure (.ident initN, .boolLit false, none, #[], #[])
+      | none, some _ =>
+        return { status := .evalError "The configuration file did not specify the initial state predicate." .configError,
+                 prints := rt.prints }
+      | none, none =>
+        return { status := .ok, generatedStates := 0, distinctStates := 0, depth := 0, prints := rt.prints }
+
+  -- 3. Classify `.cfg` `PROPERTY` items, validate levels, and assemble all invariants
   let classified := classifyProperties env env.config.properties
+  -- Reject primed / action-level / temporal formulas in `INVARIANT` & `CONSTRAINT` (exit 76)!
+  for invName in env.config.invariants do
+    if exprLevel env (.ident invName) ≥ 2 then
+      return { status := .evalError s!"Invariant '{invName}' is not a state-level predicate (contains primed variables or temporal operators)." .eval,
+               prints := rt.prints }
+  for (invName, invE) in cfg.extraInvariants do
+    if exprLevel env invE ≥ 2 then
+      return { status := .evalError s!"Invariant '{invName}' is not a state-level predicate." .eval,
+               prints := rt.prints }
+  for cName in env.config.constraints do
+    if exprLevel env (.ident cName) ≥ 2 then
+      return { status := .evalError s!"CONSTRAINT '{cName}' is not a state-level predicate." .eval,
+               prints := rt.prints }
+  for acName in env.config.actionConstraints do
+    if exprLevel env (.ident acName) ≥ 3 then
+      return { status := .evalError s!"ACTION_CONSTRAINT '{acName}' cannot be a temporal formula." .eval,
+               prints := rt.prints }
+
+  for (pName, pExpr) in classified.actionProps do
+    if exprHasCompose env pExpr then
+      return { status := .evalError s!"Evaluating action property {pName} failed: action composition (\\cdot) is not supported by default TLC." .eval,
+               prints := rt.prints }
+
   let mut allInvs : Array (String × Expr) := #[]
   for invName in env.config.invariants do
     allInvs := allInvs.push (invName, .ident invName)
@@ -1053,7 +1388,7 @@ def checkModel (env : EvalEnv) (cfg : CheckConfig := {}) : IO CheckResult := do
 
   -- 5. Mode dispatch: Simulation or DFID
   if cfg.simulate then
-    return runSimulation env cfg initExpr nextExpr classified allInvs rt
+    return runSimulation env cfg initExpr nextExpr fairness specHyps classified allInvs rt
   if let some dfidMax := cfg.dfidDepth then
     return runDfid env cfg dfidMax initExpr nextExpr classified allInvs symGroup? rt
 
@@ -1063,8 +1398,10 @@ def checkModel (env : EvalEnv) (cfg : CheckConfig := {}) : IO CheckResult := do
     !cfg.continueOnError &&
     !cfg.recordGraph &&
     classified.liveness.isEmpty &&
+    classified.safetyTemporal.isEmpty &&
     classified.actionProps.isEmpty &&
     classified.initialPreds.isEmpty &&
+    specHyps.isEmpty &&
     symGroup?.isNone &&
     env.config.view.isNone &&
     env.config.postconditions.isEmpty &&
@@ -1129,6 +1466,6 @@ def checkModel (env : EvalEnv) (cfg : CheckConfig := {}) : IO CheckResult := do
         pure ()
 
   -- 7. General Interpreter BFS fallback (exact, collision-free, full feature set)
-  return runGeneralBfs env cfg initExpr nextExpr fairness classified allInvs symGroup? rt
+  return runGeneralBfs env cfg initExpr nextExpr fairness specHyps classified allInvs symGroup? rt
 
 end Tla.Engine
