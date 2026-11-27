@@ -204,7 +204,53 @@ def main : IO UInt32 := do
     ok := ok && (← assertEq "Tlapm proved" pres.proved 2)
     ok := ok && (← assertEq "Tlapm failed" pres.failed 0)
 
-  -- 11. Comprehensive unit test suite (`Tests/Suite.lean`)
+  -- 11. Tla.Engine end-to-end model checking, liveness, statechart JSON & Veil skeleton
+  let runFixture (tlaPath cfgPath : String) (cfg : Tla.Engine.CheckConfig := {}) :
+      IO (Except String Tla.Engine.CheckResult) := do
+    let mSrc ← IO.FS.readFile tlaPath
+    let cSrc ← IO.FS.readFile cfgPath
+    match Tla.Syntax.parseModule mSrc, Tla.Syntax.parseConfig cSrc with
+    | .ok m, .ok mc =>
+      let parseMod := fun s => (Tla.Syntax.parseModule s).mapError toString
+      match ← Tla.Core.buildEnvIO m #["Tests/fixtures"] parseMod mc with
+      | .ok env => return .ok (← Tla.Engine.checkModel env cfg)
+      | .error e => return .error e.message
+    | .error e, _ => return .error (toString e)
+    | _, .error e => return .error (toString e)
+
+  match ← runFixture "Tests/fixtures/Peterson.tla" "Tests/fixtures/Peterson.cfg" with
+  | .error e => IO.eprintln s!"FAIL [Engine Peterson]: {e}"; ok := false
+  | .ok r =>
+    ok := ok && (← assertEq "Peterson status" r.status .ok)
+    ok := ok && (← assertEq "Peterson gen" r.generatedStates 45)
+    ok := ok && (← assertEq "Peterson dist" r.distinctStates 26)
+    ok := ok && (← assertEq "Peterson depth" r.depth 8)
+
+  match ← runFixture "Tests/fixtures/DieHard.tla" "Tests/fixtures/DieHard.cfg" with
+  | .error e => IO.eprintln s!"FAIL [Engine DieHard]: {e}"; ok := false
+  | .ok r =>
+    ok := ok && (← assertEq "DieHard violation" r.status (.invariantViolated "NotSolved" false))
+
+  match ← runFixture "Tests/fixtures/Deadlock.tla" "Tests/fixtures/Deadlock.cfg" with
+  | .error e => IO.eprintln s!"FAIL [Engine Deadlock]: {e}"; ok := false
+  | .ok r =>
+    ok := ok && (← assertEq "Deadlock detected" r.status .deadlock)
+
+  match ← runFixture "Tests/fixtures/LivenessFairness.tla" "Tests/fixtures/LivenessFairness.cfg" with
+  | .error e => IO.eprintln s!"FAIL [Engine LivenessFairness]: {e}"; ok := false
+  | .ok r =>
+    ok := ok && (← assertEq "LivenessFairness ok" r.status .ok)
+
+  match ← runFixture "Tests/fixtures/LivenessFairness.tla" "Tests/fixtures/LivenessFail.cfg" with
+  | .error e => IO.eprintln s!"FAIL [Engine LivenessFail]: {e}"; ok := false
+  | .ok r =>
+    match r.status with
+    | .livenessViolated _ => pure ()
+    | other =>
+      IO.eprintln s!"FAIL [Engine LivenessFail]: expected livenessViolated, got {repr other}"
+      ok := false
+
+  -- 12. Comprehensive unit test suite (`Tests/Suite.lean`)
   ok := ok && (← Tests.Suite.runAll)
 
   if ok then

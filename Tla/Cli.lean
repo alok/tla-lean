@@ -101,6 +101,7 @@ structure CliOptions where
   libraryPaths : Array String := #[]
   workers : WorkersSpec := .fixed 1
   checkDeadlock : Bool := true
+  deadlockFlagSet : Bool := false
   continueOnError : Bool := false
   dfidDepth : Option Nat := none
   simulate : Option SimulateOptions := none
@@ -133,6 +134,8 @@ structure CliOptions where
   messagesAsErrors : Array Nat := #[]
   -- tla-lean extensions
   statechartJson : Bool := false
+  chartBudget : Nat := 500
+  maxStates : Nat := 100000
   emitVeil : Bool := false
   emitCert : Bool := false
   jsonOutput : Bool := false
@@ -312,7 +315,7 @@ where
     | "-workers" :: [] | "--workers" :: [] =>
       throw "missing argument for -workers"
     | "-deadlock" :: rest =>
-      loop rest { opts with checkDeadlock := false }
+      loop rest { opts with checkDeadlock := false, deadlockFlagSet := true }
     | "-continue" :: rest =>
       loop rest { opts with continueOnError := true }
     | "-dfid" :: d :: rest =>
@@ -459,6 +462,16 @@ where
     | "-messagesAsErrors" :: [] => throw "missing argument for -messagesAsErrors"
     -- tla-lean extensions
     | "--statechart-json" :: rest => loop rest { opts with statechartJson := true }
+    | "--chart-budget" :: n :: rest =>
+      match parseNatStrict n with
+      | some v => loop rest { opts with chartBudget := v }
+      | none => throw s!"invalid --chart-budget value: '{n}'"
+    | "--chart-budget" :: [] => throw "missing argument for --chart-budget"
+    | "--max-states" :: n :: rest =>
+      match parseNatStrict n with
+      | some v => loop rest { opts with maxStates := v }
+      | none => throw s!"invalid --max-states value: '{n}'"
+    | "--max-states" :: [] => throw "missing argument for --max-states"
     | "--emit-veil" :: rest => loop rest { opts with emitVeil := true }
     | "--emit-cert" :: rest => loop rest { opts with emitCert := true }
     | "--json" :: rest => loop rest { opts with jsonOutput := true }
