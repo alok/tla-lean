@@ -151,8 +151,41 @@ def main : IO UInt32 := do
     IO.eprintln "FAIL [ParseError.tla]: expected parse error"
     ok := false
 
+  -- 9. Tla.Core env, evaluator, and 63-bit/64-bit fingerprinting on Counter
+  match Tla.Syntax.parseModule counterSrc, Tla.Syntax.parseConfig counterCfgSrc with
+  | .ok m, .ok cfg =>
+    let parseMod := fun s => (Tla.Syntax.parseModule s).mapError toString
+    match ← Tla.Core.buildEnvIO m #["Tests/fixtures"] parseMod cfg with
+    | .error e =>
+      IO.eprintln s!"FAIL [Core.buildEnvIO Counter]: {e.message}"
+      ok := false
+    | .ok env =>
+      match Tla.Core.resolveInitNext env with
+      | .error e =>
+        IO.eprintln s!"FAIL [Core.resolveInitNext Counter]: {e.message}"
+        ok := false
+      | .ok (initExpr, nextExpr, _, _) =>
+        match Tla.Core.evalInit env initExpr with
+        | .error e =>
+          IO.eprintln s!"FAIL [Core.evalInit Counter]: {e.message}"
+          ok := false
+        | .ok (inits, _) =>
+          ok := ok && (← assertEq "Counter init count" inits.size 1)
+          if h : 0 < inits.size then
+            let s0 := inits[0]
+            let fp63 := Tla.Core.fp63State s0
+            ok := ok && (← assertEq "fp63 < 2^63" (decide (fp63 < (1 <<< 63))) true)
+            let actions := Tla.Core.splitNextActions env nextExpr
+            match Tla.Core.evalNext env actions s0 with
+            | .error e =>
+              IO.eprintln s!"FAIL [Core.evalNext Counter]: {e.message}"
+              ok := false
+            | .ok (succs, _) =>
+              ok := ok && (← assertEq "Counter succ count from init" (decide (succs.size > 0)) true)
+  | _, _ => ok := false
+
   if ok then
-    IO.println s!"OK: {Tla.packageName} {Tla.version} CLI & Syntax tests passed"
+    IO.println s!"OK: {Tla.packageName} {Tla.version} CLI, Syntax & Core tests passed"
     return 0
   else
     return 1

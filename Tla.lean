@@ -6,3 +6,8 @@ import Tla.Syntax.Lexer
 import Tla.Syntax.Parser
 import Tla.Syntax.Config
 import Tla.Syntax.Pretty
+import Tla.Core.Value
+import Tla.Core.Fingerprint
+import Tla.Core.StdModules
+import Tla.Core.Env
+import Tla.Core.Eval
