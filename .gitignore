@@ -1,0 +1,9 @@
+/.lake/
+/build/
+.DS_Store
+*.barrel
+profiler*.json
+*.prof
+*.trace
+bench/.lake/
+fuzz/.lake/

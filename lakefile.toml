@@ -1,0 +1,35 @@
+name = "tla-lean"
+version = "0.1.0"
+description = "Fast, formally verified TLA+ interpreter, model checker, and proof checker in Lean 4"
+keywords = [
+  "tla",
+  "tlaplus",
+  "model-checking",
+  "formal-verification",
+  "software-verification",
+  "cli",
+]
+license = "Apache-2.0"
+licenseFiles = ["LICENSE"]
+readmeFile = "README.md"
+platformIndependent = true
+reservoir = true
+
+defaultTargets = ["Tla", "tla-lean"]
+testDriver = "«tla-test»"
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+pp.unicode.fun = true
+
+[[lean_lib]]
+name = "Tla"
+
+[[lean_exe]]
+name = "tla-lean"
+root = "Main"
+
+[[lean_exe]]
+name = "tla-test"
+root = "Tests"

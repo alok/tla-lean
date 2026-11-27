@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build default targets
+        run: lake build
+
+      - name: Verify zero sorry in Tla library
+        run: |
+          if grep -rnw --include='*.lean' "sorry" Tla.lean Tla/; then
+            echo "Found sorry in Tla library!"
+            exit 1
+          fi
+
+      - name: Verify Reservoir metadata and run test suite
+        run: |
+          lake reservoir-config 1.0.0
+          lake check-test
+          lake test
