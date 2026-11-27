@@ -62,9 +62,22 @@ def main (args : List String) : IO UInt32 := do
         else
           IO.println (prettyModule mod)
         return ExitCode.ok
-    | .check | .prove =>
+    | .prove =>
+      match ← parseSpecAndConfig opts with
+      | .error code => return code
+      | .ok (_, mod, _) =>
+        let res := Tla.Proofs.Tlapm.checkModule mod
+        if opts.emitCert then
+          IO.println (Tla.Proofs.Tlapm.emitLeanCertificate mod res)
+        else if opts.jsonOutput then
+          let status := if res.failed == 0 then "ok" else "failed"
+          IO.println s!"\{\"status\":{jsonStr status},\"module\":{jsonStr res.moduleName},\"proved\":{res.proved},\"omitted\":{res.omitted},\"failed\":{res.failed},\"total\":{res.obligations.size}}"
+        else
+          IO.println (Tla.Proofs.Tlapm.formatReport res)
+        return if res.failed == 0 then ExitCode.ok else ExitCode.tlcError
+    | .check =>
       match ← parseSpecAndConfig opts with
       | .error code => return code
       | .ok (specPath, mod, _) =>
-        IO.eprintln s!"{Tla.packageName} {Tla.version}: parsed module {mod.name} ({specPath}); engine/prover integration pending"
+        IO.eprintln s!"{Tla.packageName} {Tla.version}: parsed module {mod.name} ({specPath}); engine integration pending"
         return ExitCode.tlcError

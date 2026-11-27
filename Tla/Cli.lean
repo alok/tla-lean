@@ -134,6 +134,7 @@ structure CliOptions where
   -- tla-lean extensions
   statechartJson : Bool := false
   emitVeil : Bool := false
+  emitCert : Bool := false
   jsonOutput : Bool := false
   noTyped : Bool := false
   deriving BEq, Repr, Inhabited
@@ -459,6 +460,7 @@ where
     -- tla-lean extensions
     | "--statechart-json" :: rest => loop rest { opts with statechartJson := true }
     | "--emit-veil" :: rest => loop rest { opts with emitVeil := true }
+    | "--emit-cert" :: rest => loop rest { opts with emitCert := true }
     | "--json" :: rest => loop rest { opts with jsonOutput := true }
     | "--no-typed" :: rest => loop rest { opts with noTyped := true }
     -- Inline -DTLA-Library anywhere in args

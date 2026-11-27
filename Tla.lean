@@ -11,3 +11,8 @@ import Tla.Core.Fingerprint
 import Tla.Core.StdModules
 import Tla.Core.Env
 import Tla.Core.Eval
+import Tla.Proofs.Bitmask
+import Tla.Proofs.BfsSoundness
+import Tla.Proofs.LivenessSoundness
+import Tla.Proofs.ValueOrder
+import Tla.Proofs.Tlapm

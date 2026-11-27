@@ -184,8 +184,27 @@ def main : IO UInt32 := do
               ok := ok && (← assertEq "Counter succ count from init" (decide (succs.size > 0)) true)
   | _, _ => ok := false
 
+  -- 10. Tla.Proofs BitSet64 & Tlapm obligation prover smoke tests
+  let bs := ((Tla.Proofs.BitSet64.empty.insertNat 0).insertNat 7).insertNat 63
+  ok := ok && (← assertEq "BitSet64 card" bs.card 3)
+  ok := ok && (← assertEq "BitSet64 mem 7" (bs.memNat 7) true)
+  ok := ok && (← assertEq "BitSet64 mem 8" (bs.memNat 8) false)
+  let tlapmSrc :=
+    "---- MODULE ProofSmoke ----\n" ++
+    "THEOREM T1 == \\A P, Q : (P /\\ Q) => P\n" ++
+    "THEOREM T2 == \\A x \\in {1, 2, 3} : x >= 1\n" ++
+    "====\n"
+  match Tla.Syntax.parseModule tlapmSrc with
+  | .error e =>
+    IO.eprintln s!"FAIL [Tlapm parse]: {e}"
+    ok := false
+  | .ok pm =>
+    let pres := Tla.Proofs.Tlapm.checkModule pm
+    ok := ok && (← assertEq "Tlapm proved" pres.proved 2)
+    ok := ok && (← assertEq "Tlapm failed" pres.failed 0)
+
   if ok then
-    IO.println s!"OK: {Tla.packageName} {Tla.version} CLI, Syntax & Core tests passed"
+    IO.println s!"OK: {Tla.packageName} {Tla.version} CLI, Syntax, Core & Proofs tests passed"
     return 0
   else
     return 1
