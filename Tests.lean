@@ -119,8 +119,40 @@ def main : IO UInt32 := do
     (escapeJsonString "a\"b\\c\nd")
     "a\\\"b\\\\c\\nd")
 
+  -- 8. Tla.Syntax parser, config parser, and pretty-printer round-trip
+  let counterSrc ← IO.FS.readFile "Tests/fixtures/Counter.tla"
+  match Tla.Syntax.parseModule counterSrc with
+  | .error e =>
+    IO.eprintln s!"FAIL [parse Counter.tla]: {e}"
+    ok := false
+  | .ok m =>
+    ok := ok && (← assertEq "Counter module name" m.name "Counter")
+    let reprinted := Tla.Syntax.prettyModule m
+    match Tla.Syntax.parseModule reprinted with
+    | .error e =>
+      IO.eprintln s!"FAIL [round-trip Counter.tla]: {e}"
+      ok := false
+    | .ok m2 =>
+      ok := ok && (← assertEq "Counter round-trip name" m2.name "Counter")
+
+  let counterCfgSrc ← IO.FS.readFile "Tests/fixtures/Counter.cfg"
+  match Tla.Syntax.parseConfig counterCfgSrc with
+  | .error e =>
+    IO.eprintln s!"FAIL [parse Counter.cfg]: {e}"
+    ok := false
+  | .ok cfg =>
+    ok := ok && (← assertEq "Counter.cfg init" cfg.init (some "Init"))
+    ok := ok && (← assertEq "Counter.cfg next" cfg.next (some "Next"))
+
+  let badSrc ← IO.FS.readFile "Tests/fixtures/ParseError.tla"
+  match Tla.Syntax.parseModule badSrc with
+  | .error _ => pure ()
+  | .ok _ =>
+    IO.eprintln "FAIL [ParseError.tla]: expected parse error"
+    ok := false
+
   if ok then
-    IO.println s!"OK: {Tla.packageName} {Tla.version} CLI & smoke tests passed"
+    IO.println s!"OK: {Tla.packageName} {Tla.version} CLI & Syntax tests passed"
     return 0
   else
     return 1
