@@ -196,7 +196,34 @@ process.exit(0);
   assert.match(cleanReport, /1,200 states/);
   assert.match(cleanReport, /wrote no chart\.mmd/);
 
-  console.log("PASS: tla-statechart skill smoke test (typed Value, 1-indexed tuple, regions, breaks, over-budget)");
+  // 6. If the compiled native tla-lean binary exists in this repo, run a real live check too!
+  const repoRoot = path.resolve(skillScripts, "..", "..", "..", "..");
+  const realBin = path.join(repoRoot, ".lake", "build", "bin", "tla-lean");
+  const dieHardSpec = path.join(repoRoot, "bench", "specs", "DieHard.tla");
+  const dieHardCfg = path.join(repoRoot, "bench", "specs", "DieHard.cfg");
+  if (fs.existsSync(realBin) && fs.existsSync(dieHardSpec) && fs.existsSync(dieHardCfg)) {
+    const outLive = path.join(tmp, "out-live-diehard");
+    let liveExit = 0;
+    try {
+      execFileSync(cli, [dieHardSpec, "--config", dieHardCfg, "--out", outLive], {
+        env: { ...process.env, TLA_LEAN: realBin },
+        encoding: "utf8",
+      });
+    } catch (err: unknown) {
+      const e = err as { status?: number; stderr?: string };
+      liveExit = e.status ?? 2;
+      if (liveExit !== 1) throw new Error(`Live DieHard expected exit 1, got ${liveExit}: ${e.stderr ?? ""}`);
+    }
+    assert.equal(liveExit, 1, "Live DieHard must exit 1 (NotSolved breaks)");
+    const liveReport = fs.readFileSync(path.join(outLive, "report.md"), "utf8");
+    const liveChart = fs.readFileSync(path.join(outLive, "chart.mmd"), "utf8");
+    assert.match(liveReport, /# DieHard/);
+    assert.match(liveReport, /## NotSolved breaks/);
+    assert.match(liveReport, /The shortest path has 6 steps/);
+    assert.match(liveChart, /stateDiagram-v2/);
+  }
+
+  console.log("PASS: tla-statechart skill smoke test (mock + live tla-lean binary)");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

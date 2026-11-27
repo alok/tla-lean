@@ -2,24 +2,32 @@ import Tla
 import LeanProfiler
 
 open LeanProfiler
+open Tla.Syntax
+open Tla.Core
+open Tla.Engine
 
 /-!
-# `tla-lean` Runtime Profiler Runner (`bench/ProfileMain.lean`)
+# `tla-lean` In-Process Runtime Profiler (`bench/ProfileMain.lean`)
 
-Runs `LeanProfiler` sessions over TLA+ specifications and emits Perfetto traces
-(`build/leanprofiler-trace.json`) plus grouped timing/heartbeat summaries
+Profiles every stage of `tla-lean` in-process with `LeanProfiler` spans:
+- `readInputs`: reading `.tla` + `.cfg` from disk
+- `lex`: `Tla.Syntax.tokenizeModule`
+- `parseModule`: `Tla.Syntax.parseModule`
+- `parseConfig`: `Tla.Syntax.parseConfig`
+- `buildEnv`: `Tla.Core.buildEnvIO` (module loading, constants, overrides)
+- `evalInit`: `Tla.Core.evalInit` (interpreter initial-state check)
+- `compileTypedSpec`: `Tla.Engine.compileTypedSpec` (flat unboxed typed-tier compiler)
+- `typedBfs` / `interpreterBfs`: `Tla.Engine.checkModel` (full exploration)
+
+Emits Perfetto traces (`build/leanprofiler-trace.json`) and grouped JSON summaries
 (`build/leanprofiler-summary.json`).
 
 Usage:
 ```sh
 cd bench
-LEAN_PROFILE=1 lake exe tla-profile specs/TwoPhaseCommit.tla specs/TwoPhaseCommit.cfg
+LEAN_PROFILE=1 lake exe tla-profile ../bench/specs/Bakery.tla ../bench/specs/Bakery.cfg
+LEAN_PROFILE=1 lake exe tla-profile /path/to/Commit.tla /path/to/Commit.cfg --workers 8 --repeats 3
 ```
-
-Once `Tla.Syntax`, `Tla.Core`, and `Tla.Engine` are exported by root `Tla.lean`,
-wire the phase hooks below (`profileLex`, `profileParse`, `profileEval`, `profileBfs`,
-`profileTypedBfs`) directly to the in-process library functions for sub-microsecond
-phase attribution alongside Perfetto flame charts.
 -/
 
 namespace TlaBench
@@ -27,22 +35,27 @@ namespace TlaBench
 structure ProfileArgs where
   specPath : String
   cfgPath : Option String := none
-  workers : String := "1"
+  workers : Nat := 1
   repeats : Nat := 1
-  binPath : String := "../.lake/build/bin/tla-lean"
+  noTyped : Bool := false
+  checkDeadlock : Bool := true
 
 private def parseArgs : List String → Except String ProfileArgs
-  | [] => .error "Usage: tla-profile <SPEC.tla> [SPEC.cfg] [--workers N] [--repeats K] [--bin PATH]"
+  | [] => .error "Usage: tla-profile <SPEC.tla> [SPEC.cfg] [--workers N] [--repeats K] [--no-typed] [--no-deadlock]"
   | spec :: rest =>
     let rec go (acc : ProfileArgs) : List String → Except String ProfileArgs
       | [] => .ok acc
-      | "--workers" :: w :: tl => go { acc with workers := w } tl
+      | "--workers" :: w :: tl =>
+        match w.toNat? with
+        | some n => go { acc with workers := max 1 n } tl
+        | none => .error s!"--workers expects a positive integer, got '{w}'"
       | "--repeats" :: k :: tl =>
         match k.toNat? with
-        | some n => go { acc with repeats := if n == 0 then 1 else n } tl
+        | some n => go { acc with repeats := max 1 n } tl
         | none => .error s!"--repeats expects a positive integer, got '{k}'"
-      | "--bin" :: b :: tl => go { acc with binPath := b } tl
       | "--config" :: c :: tl => go { acc with cfgPath := some c } tl
+      | "--no-typed" :: tl => go { acc with noTyped := true } tl
+      | "--no-deadlock" :: tl => go { acc with checkDeadlock := false } tl
       | cfg :: tl =>
         if acc.cfgPath.isNone && !cfg.startsWith "-" then
           go { acc with cfgPath := some cfg } tl
@@ -50,49 +63,90 @@ private def parseArgs : List String → Except String ProfileArgs
           .error s!"Unexpected argument '{cfg}'"
     go { specPath := spec } rest
 
-/-- Phase hook: read `.tla` and `.cfg` sources from disk. -/
-private def profileReadInputs (specPath : String) (cfgPath : Option String) : IO (String × Option String) :=
-  span "readInputs" do
-    let tlaSrc ← IO.FS.readFile specPath
-    let cfgSrc ← match cfgPath with
+private def defaultCfgPath (specPath : System.FilePath) : System.FilePath :=
+  let s := specPath.toString
+  if s.endsWith ".tla" then
+    System.FilePath.mk ((s.dropEnd 4).toString ++ ".cfg")
+  else
+    System.FilePath.mk (s ++ ".cfg")
+
+/-- Force evaluation of a pure computation *inside* a `LeanProfiler` span (preventing strict
+    call-by-value hoisting before timing starts). -/
+@[noinline]
+private def spanPure {α : Type} (name : String) (f : Unit → α) : IO α :=
+  LeanProfiler.Internal.spanThunk name fun () => pure (f ())
+
+private def runOneIteration (args : ProfileArgs) : IO (UInt32 × CheckResult × Bool) := do
+  let specFp := System.FilePath.mk args.specPath
+  let cfgFp? : Option System.FilePath ← match args.cfgPath with
+    | some p => pure (some (System.FilePath.mk p))
+    | none =>
+      let cand := defaultCfgPath specFp
+      if ← cand.pathExists then pure (some cand) else pure none
+
+  let (tlaSrc, cfgSrc?) ← span "readInputs" do
+    let s ← IO.FS.readFile specFp
+    let c ← match cfgFp? with
       | some p => some <$> IO.FS.readFile p
       | none => pure none
-    return (tlaSrc, cfgSrc)
+    return (s, c)
 
-/-- Phase hook: lex `.tla` source (wire to `Tla.Syntax.Lexer.tokenize` when exported). -/
-private def profileLex (tlaSrc : String) : IO Nat :=
-  span "lex" do
-    -- Placeholder byte-count touch until `Tla.Syntax.Lexer` is exported in `Tla.lean`.
-    return tlaSrc.utf8ByteSize
+  let _tokCount ← match ← spanPure "lex" (fun () => Tla.Syntax.Lexer.tokenizeModule tlaSrc) with
+    | .ok (toks, _) => pure toks.size
+    | .error err => throw <| IO.userError s!"lex error: {err}"
 
-/-- Phase hook: parse `.tla` + `.cfg` AST (wire to `Tla.Syntax.Parser` + `Config`). -/
-private def profileParse (tlaSrc : String) (cfgSrc : Option String) : IO Nat :=
-  span "parse" do
-    return tlaSrc.length + (cfgSrc.map String.length |>.getD 0)
+  let mod ← match ← spanPure "parseModule" (fun () => parseModule tlaSrc) with
+    | .ok m => pure m
+    | .error err => throw <| IO.userError s!"parse error: {err}"
 
-/-- Phase hook: expression evaluation / init generation (wire to `Tla.Core.Eval`). -/
-private def profileEval : IO Unit :=
-  span "eval" (pure ())
+  let cfgText? := cfgSrc? <|> mod.embeddedConfig
+  let cfg ← match cfgText? with
+    | none => pure ({} : ModelConfig)
+    | some txt =>
+      match ← spanPure "parseConfig" (fun () => parseConfig txt) with
+      | .ok c => pure c
+      | .error err => throw <| IO.userError s!"config error: {err}"
 
-/-- Phase hook: interpreter BFS exploration (wire to `Tla.Engine.Bfs`). -/
-private def profileBfs : IO Unit :=
-  span "bfs" (pure ())
+  let searchPaths : Array System.FilePath :=
+    (match specFp.parent with | some p => #[p] | none => #[]) ++ #[System.FilePath.mk "."]
+  let parseMod := fun s => (parseModule s).mapError toString
+  let env ← span "buildEnv" do
+    match ← buildEnvIO mod searchPaths parseMod cfg with
+    | .ok e => return e
+    | .error err => throw <| IO.userError s!"env error: {err.message}"
 
-/-- Phase hook: typed-tier flat unboxed BFS exploration (wire to `Tla.Engine.TypedIR`). -/
-private def profileTypedBfs (args : ProfileArgs) : IO UInt32 :=
-  span "typedBfs" do
-    let binExists ← System.FilePath.pathExists args.binPath
-    if !binExists then
-      IO.eprintln s!"[tla-profile] Binary not found at {args.binPath}; skipping subprocess check."
-      return 0
-    let mut cliArgs : Array String := #["-workers", args.workers]
-    if let some cfg := args.cfgPath then
-      cliArgs := cliArgs ++ #["-config", cfg]
-    cliArgs := cliArgs.push args.specPath
-    let out ← IO.Process.output { cmd := args.binPath, args := cliArgs }
-    if out.exitCode != 0 then
-      IO.eprintln s!"[tla-profile] tla-lean exited {out.exitCode}: {out.stderr.trimAscii}"
-    return out.exitCode
+  -- Resolve init/next/invariants for standalone `evalInit` and `compileTypedSpec` attribution
+  let typedCompiled ← match resolveInitNext env with
+    | .error _ => pure false
+    | .ok (initE, nextE, _, _) =>
+      let _ ← spanPure "evalInit" fun () =>
+        match evalInit env initE with
+        | .ok (states, _) => states.size
+        | .error _ => 0
+      if args.noTyped then
+        pure false
+      else
+        spanPure "compileTypedSpec" fun () =>
+          let invExprs := env.config.invariants.map fun n => (n, Expr.ident n)
+          let cExprs := env.config.constraints.map fun n => Expr.ident n
+          let acExprs := env.config.actionConstraints.map fun n => Expr.ident n
+          let dl := args.checkDeadlock && env.config.checkDeadlock
+          (compileTypedSpec env initE nextE invExprs cExprs acExprs dl).isSome
+
+  let checkCfg : CheckConfig := {
+    workers := args.workers
+    checkDeadlock := args.checkDeadlock && env.config.checkDeadlock
+    useTypedTier := !args.noTyped
+    fpIndex := 0
+    seed := 0
+  }
+
+  let phaseName := if !args.noTyped && typedCompiled then "typedBfs" else "interpreterBfs"
+  let res ← span phaseName do
+    checkModel env checkCfg
+
+  let code : UInt32 := if res.status == .ok then 0 else 1
+  return (code, res, typedCompiled)
 
 end TlaBench
 
@@ -103,13 +157,11 @@ def main (args : List String) : IO UInt32 := do
     return 2
   | .ok cfg =>
     profileFromEnvironment "tla-lean-profile" do
-      IO.println s!"tla-profile (tla-lean {Tla.version}) on {cfg.specPath} (repeats={cfg.repeats})"
-      let mut lastExit : UInt32 := 0
-      for _ in [:cfg.repeats] do
-        let (tlaSrc, cfgSrc) ← TlaBench.profileReadInputs cfg.specPath cfg.cfgPath
-        let _ ← TlaBench.profileLex tlaSrc
-        let _ ← TlaBench.profileParse tlaSrc cfgSrc
-        TlaBench.profileEval
-        TlaBench.profileBfs
-        lastExit ← TlaBench.profileTypedBfs cfg
-      return lastExit
+      let mut lastCode : UInt32 := 0
+      for iter in [:cfg.repeats] do
+        let (code, res, typed) ← TlaBench.runOneIteration cfg
+        lastCode := code
+        if iter + 1 == cfg.repeats then
+          let tier := if !cfg.noTyped && typed then "typed-tier" else "interpreter"
+          IO.println s!"tla-profile ({Tla.packageName} {Tla.version}, {tier}, workers={cfg.workers}) {cfg.specPath}: generated={res.generatedStates} distinct={res.distinctStates} depth={res.depth} status={repr res.status}"
+      return lastCode
