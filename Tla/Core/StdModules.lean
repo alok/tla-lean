@@ -183,30 +183,30 @@ def stdOpArity? (name : String) : Option Nat :=
 
 @[inline] def checkInt32 (n : Int) (rt : TlcRuntime) (desc : String) : EvalM Int :=
   if rt.strictInt32 && (n < minTlcInt || n > maxTlcInt) then
-    evalErr s!"Overflow when computing {desc}" .moduleError
+    evalErr s!"Overflow when computing {desc}" .eval
   else
     .ok n
 
 /-- TLA+ integer exponentiation `base ^ exp` (`exp ≥ 0`, `0^0` undefined). -/
 def tlaPow (base exp : Int) (rt : TlcRuntime) : EvalM Int := do
   if exp < 0 then
-    return ← evalErr s!"The second argument of ^ should be a natural number, got {exp}" .moduleError
+    return ← evalErr s!"The second argument of ^ should be a natural number, got {exp}" .eval
   if base == 0 && exp == 0 then
-    return ← evalErr "0^0 is undefined." .moduleError
+    return ← evalErr "0^0 is undefined." .eval
   let res := base ^ exp.toNat
   checkInt32 res rt s!"{base}^{exp}"
 
 /-- TLA+ floor division `a \div b` (`b ≠ 0`). -/
 def tlaDiv (a b : Int) (rt : TlcRuntime) : EvalM Int := do
   if b == 0 then
-    return ← evalErr "The second argument of \\div is 0." .moduleError
+    return ← evalErr "The second argument of \\div is 0." .eval
   let q := Int.fdiv a b
   checkInt32 q rt s!"{a} \\div {b}"
 
 /-- TLA+ Euclidean modulo `a % b` (`b > 0`, result in `0 .. b-1`). -/
 def tlaMod (a b : Int) : EvalM Int := do
   if b ≤ 0 then
-    return ← evalErr s!"The second argument of % should be a positive number, got {b}" .moduleError
+    return ← evalErr s!"The second argument of % should be a positive number, got {b}" .eval
   return Int.emod a b
 
 /-! ### String Slicing Helper (1-based Character Indexing) -/
@@ -258,7 +258,7 @@ def evalWarshall (rel : TlaValue) (maxSetSize : Nat := defaultMaxSetSize) : Eval
   for p in pairs do
     let seq ← asSequence p
     if seq.size != 2 then
-      return ← evalErr s!"Warshall expects a set of 2-tuples, got element {formatValue p}" .moduleError
+      return ← evalErr s!"Warshall expects a set of 2-tuples, got element {formatValue p}" .eval
     let u := seq[0]!
     let v := seq[1]!
     let ui ← match nodeIdx.get? u with
@@ -307,9 +307,9 @@ private def bagAdd (a b : TlaValue) : EvalM TlaValue := do
   let ae ← toFnEntries a
   let be ← toFnEntries b
   if !bagIsValid ae then
-    return ← evalErr s!"First argument of (+) is not a bag: {formatValue a}" .moduleError
+    return ← evalErr s!"First argument of (+) is not a bag: {formatValue a}" .eval
   if !bagIsValid be then
-    return ← evalErr s!"Second argument of (+) is not a bag: {formatValue b}" .moduleError
+    return ← evalErr s!"Second argument of (+) is not a bag: {formatValue b}" .eval
   let mut out : Array (TlaValue × TlaValue) := Array.mkEmpty (ae.size + be.size)
   let mut i : Nat := 0
   let mut j : Nat := 0
@@ -358,7 +358,7 @@ private def bagSqSubseteq (a b : TlaValue) : EvalM Bool := do
 private def bagSubBag (b : TlaValue) (maxSetSize : Nat) : EvalM TlaValue := do
   let entries ← toFnEntries b
   if !bagIsValid entries then
-    return ← evalErr s!"Argument of SubBag is not a bag: {formatValue b}" .moduleError
+    return ← evalErr s!"Argument of SubBag is not a bag: {formatValue b}" .eval
   let n := entries.size
   if n == 0 then
     return .set #[.fn #[]]
@@ -616,11 +616,11 @@ private def evalTlcGet (key : TlaValue) (rt : TlcRuntime) : EvalM TlaValue := do
   match key with
   | .int n =>
     if n < 0 then
-      evalErr s!"The argument of TLCGet should be a nonnegative integer, got {n}" .moduleError
+      evalErr s!"The argument of TLCGet should be a nonnegative integer, got {n}" .eval
     else
       match rt.registers.get? n.toNat with
       | some v => return v
-      | none => evalErr s!"TLCGet({n}) was undefined." .moduleError
+      | none => evalErr s!"TLCGet({n}) was undefined." .eval
   | .str s =>
     match s with
     | "level"     => return .int (Int.ofNat rt.level)
@@ -661,20 +661,20 @@ private def evalTlcGet (key : TlaValue) (rt : TlcRuntime) : EvalM TlaValue := do
       if s.startsWith "s:" then
         match rt.namedRegisters.get? s with
         | some v => return v
-        | none => evalErr s!"TLCGet({s}) was undefined." .moduleError
+        | none => evalErr s!"TLCGet({s}) was undefined." .eval
       else if s.startsWith "-D" then
         let prop := (s.drop 2).toString
         return .str (rt.properties.getD prop s)
       else
-        evalErr s!"TLCGet({s}) was undefined." .moduleError
+        evalErr s!"TLCGet({s}) was undefined." .eval
   | _ =>
-    evalErr s!"The argument of TLCGet should be a nonnegative integer or string, got {formatValue key}" .moduleError
+    evalErr s!"The argument of TLCGet should be a nonnegative integer or string, got {formatValue key}" .eval
 
 private def evalTlcSet (key val : TlaValue) (rt : TlcRuntime) : EvalM (TlaValue × TlcRuntime) := do
   match key with
   | .int n =>
     if n < 0 then
-      evalErr s!"The first argument of TLCSet should be a nonnegative integer, got {n}" .moduleError
+      evalErr s!"The first argument of TLCSet should be a nonnegative integer, got {n}" .eval
     else
       return (.bool true, { rt with registers := rt.registers.insert n.toNat val })
   | .str s =>
@@ -689,9 +689,9 @@ private def evalTlcSet (key val : TlaValue) (rt : TlcRuntime) : EvalM (TlaValue 
       let prop := (s.drop 2).toString
       return (.bool true, { rt with properties := rt.properties.insert prop (formatValue val) })
     else
-      evalErr s!"The first argument of TLCSet is invalid: {formatValue key}" .moduleError
+      evalErr s!"The first argument of TLCSet is invalid: {formatValue key}" .eval
   | _ =>
-    evalErr s!"The first argument of TLCSet should be a nonnegative integer, got {formatValue key}" .moduleError
+    evalErr s!"The first argument of TLCSet should be a nonnegative integer, got {formatValue key}" .eval
 
 /-! ### Main First-Order Standard Operator Dispatcher -/
 
@@ -864,16 +864,16 @@ def evalStdOp (name : String) (args : Array TlaValue) (rt : TlcRuntime) :
     requireArity name args 1
     let seq ← asSequence args[0]!
     if h : 0 < seq.size then return (seq[0], rt)
-    else evalErr "Attempted to apply Head to the empty sequence." .moduleError
+    else evalErr "Attempted to apply Head to the empty sequence." .eval
   | "Tail" =>
     requireArity name args 1
     match args[0]! with
     | .str s =>
-      if s.isEmpty then evalErr "Attempted to apply Tail to the empty string." .moduleError
+      if s.isEmpty then evalErr "Attempted to apply Tail to the empty string." .eval
       else return (.str (stringSliceChars s 1 s.length), rt)
     | v =>
       let seq ← asSequence v
-      if seq.isEmpty then evalErr "Attempted to apply Tail to the empty sequence." .moduleError
+      if seq.isEmpty then evalErr "Attempted to apply Tail to the empty sequence." .eval
       else return (.tuple (seq.extract 1 seq.size), rt)
   | "SubSeq" =>
     requireArity name args 3
@@ -883,13 +883,13 @@ def evalStdOp (name : String) (args : Array TlaValue) (rt : TlcRuntime) :
     | .str s =>
       if m > n then return (.str "", rt)
       if m < 1 || n > Int.ofNat s.length then
-        return ← evalErr s!"SubSeq indices {m}..{n} out of bounds for string of length {s.length}" .moduleError
+        return ← evalErr s!"SubSeq indices {m}..{n} out of bounds for string of length {s.length}" .eval
       return (.str (stringSliceChars s (m - 1).toNat n.toNat), rt)
     | v =>
       let seq ← asSequence v
       if m > n then return (.tuple #[], rt)
       if m < 1 || n > Int.ofNat seq.size then
-        return ← evalErr s!"SubSeq indices {m}..{n} out of bounds for sequence of length {seq.size}" .moduleError
+        return ← evalErr s!"SubSeq indices {m}..{n} out of bounds for sequence of length {seq.size}" .eval
       return (.tuple (seq.extract (m - 1).toNat n.toNat), rt)
   -- FiniteSets
   | "IsFiniteSet" =>
@@ -898,7 +898,7 @@ def evalStdOp (name : String) (args : Array TlaValue) (rt : TlcRuntime) :
   | "Cardinality" =>
     requireArity name args 1
     if !args[0]!.isSet then
-      return ← evalErr s!"Attempted to compute cardinality of non-set {formatValue args[0]!}" .moduleError
+      return ← evalErr s!"Attempted to compute cardinality of non-set {formatValue args[0]!}" .eval
     return (.int (Int.ofNat (← cardinality args[0]! maxSz)), rt)
   -- Bags
   | "EmptyBag" => return (.fn #[], rt)
@@ -955,7 +955,7 @@ def evalStdOp (name : String) (args : Array TlaValue) (rt : TlcRuntime) :
     let mut total : Int := 0
     for (_, v) in entries do
       let c ← asInt v
-      if c ≤ 0 then return ← evalErr s!"Argument of BagCardinality is not a bag: {formatValue args[0]!}" .moduleError
+      if c ≤ 0 then return ← evalErr s!"Argument of BagCardinality is not a bag: {formatValue args[0]!}" .eval
       total := total + c
     return (.int total, rt)
   -- TLC
@@ -977,7 +977,7 @@ def evalStdOp (name : String) (args : Array TlaValue) (rt : TlcRuntime) :
       let msg ← formatValueExpanded args[1]! maxSz
       evalErr s!"The first argument of Assert evaluated to FALSE; the second argument was:\n{msg}" .assertFailed
     | other =>
-      evalErr s!"The first argument of Assert should be a boolean, got {formatValue other}" .moduleError
+      evalErr s!"The first argument of Assert should be a boolean, got {formatValue other}" .eval
   | "JavaTime" =>
     return (.int 0, rt)
   | ":>" =>
@@ -1013,7 +1013,7 @@ def evalStdOp (name : String) (args : Array TlaValue) (rt : TlcRuntime) :
     requireArity name args 1
     let elems ← toSetArray args[0]! maxSz
     if elems.isEmpty then
-      return ← evalErr "Attempted to apply RandomElement to the empty set." .moduleError
+      return ← evalErr "Attempted to apply RandomElement to the empty set." .eval
     let (idx, st') := javaRandomNextInt rt.rngState elems.size
     return (elems[idx]!, { rt with rngState := st' })
   -- TLCExt
@@ -1061,7 +1061,7 @@ def evalStdOp (name : String) (args : Array TlaValue) (rt : TlcRuntime) :
     for pair in statePairs do
       let seq ← asSequence pair
       if seq.size != 2 then
-        return ← evalErr s!"Invalid CounterExample state entry: {formatValue pair}" .moduleError
+        return ← evalErr s!"Invalid CounterExample state entry: {formatValue pair}" .eval
       indexed := indexed.push (← asInt seq[0]!, seq[1]!)
     let sorted := indexed.qsort (fun a b => a.1 < b.1)
     return (.tuple (sorted.map Prod.snd), rt)
@@ -1072,17 +1072,17 @@ def evalStdOp (name : String) (args : Array TlaValue) (rt : TlcRuntime) :
     requireArity name args 2
     let k ← asInt args[0]!
     if k < 0 then
-      return ← evalErr s!"First argument of RandomSubset must be nonnegative, got {k}" .moduleError
+      return ← evalErr s!"First argument of RandomSubset must be nonnegative, got {k}" .eval
     evalRandomSubset k.toNat args[1]! rt
   | "RandomSetOfSubsets" =>
     requireArity name args 3
     let picks ← asInt args[0]!
     let sz ← asInt args[1]!
     if picks < 0 || sz < 0 then
-      return ← evalErr "RandomSetOfSubsets expects nonnegative counts" .moduleError
+      return ← evalErr "RandomSetOfSubsets expects nonnegative counts" .eval
     let elems ← toSetArray args[2]! maxSz
     if sz.toNat > elems.size then
-      return ← evalErr s!"Second argument of RandomSetOfSubsets ({sz}) exceeds set size {elems.size}" .moduleError
+      return ← evalErr s!"Second argument of RandomSetOfSubsets ({sz}) exceeds set size {elems.size}" .eval
     let prob : Float := if elems.isEmpty then 0.0 else sz.toNat.toFloat / elems.size.toFloat
     evalTossSubsets elems picks.toNat prob rt
   | "RandomSubsetSet" =>
@@ -1090,9 +1090,9 @@ def evalStdOp (name : String) (args : Array TlaValue) (rt : TlcRuntime) :
     let picks ← asInt args[0]!
     let pStr ← asStr args[1]!
     if picks < 0 then
-      return ← evalErr "RandomSubsetSet expects nonnegative count" .moduleError
+      return ← evalErr "RandomSubsetSet expects nonnegative count" .eval
     match parseProbFloat pStr with
-    | none => evalErr s!"RandomSubsetSet invalid probability string: {pStr}" .moduleError
+    | none => evalErr s!"RandomSubsetSet invalid probability string: {pStr}" .eval
     | some prob =>
       let elems ← toSetArray args[2]! maxSz
       evalTossSubsets elems picks.toNat prob rt

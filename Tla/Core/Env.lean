@@ -75,6 +75,7 @@ structure EvalEnv where
   config            : ModelConfig := {}
   maxSetSize        : Nat := defaultMaxSetSize
   modelRanks        : Std.HashMap String UInt32 := {}
+  hasCustomOpDefs   : Bool := false
   deriving Inhabited
 
 /-! ### `ConfigValue` Conversion -/
@@ -422,6 +423,24 @@ def buildEnv (root : Module)
       env := { env with moduleOpOverrides := env.moduleOpOverrides.insert (modName, ov.name) ov.target }
     | none =>
       env := { env with opOverrides := env.opOverrides.insert ov.name ov.target }
+  -- Detect whether any user-defined operator or override uses an infix/prefix symbol name
+  -- (e.g. `-`, `+`, `++`, `-.`) so `evalBinary`/`evalUnary` can skip custom lookup in O(1) when false.
+  let isSymbolOpName (s : String) : Bool :=
+    match s.toList with
+    | [] => false
+    | c :: _ => !(c.isAlpha || c == '_')
+  let mut hasCustom := false
+  for (name, _) in env.opDefs.toList do
+    if isSymbolOpName name then hasCustom := true
+  if !hasCustom then
+    for ((_, name), _) in env.moduleOpDefs.toList do
+      if isSymbolOpName name then hasCustom := true
+  if !hasCustom then
+    for (name, _) in env.opOverrides.toList do
+      if isSymbolOpName name then hasCustom := true
+  if !hasCustom then
+    for (name, _) in env.opArgOverrides.toList do
+      if isSymbolOpName name then hasCustom := true
   -- Assign deterministic 0-based TLC ranks to model values
   let mut ranks : Std.HashMap String UInt32 := {}
   let mut nextRank : UInt32 := 0
@@ -429,7 +448,7 @@ def buildEnv (root : Module)
     if !ranks.contains mn then
       ranks := ranks.insert mn nextRank
       nextRank := nextRank + 1
-  env := { env with modelRanks := ranks }
+  env := { env with modelRanks := ranks, hasCustomOpDefs := hasCustom }
   return env
 
 /-- Load all referenced modules from disk and construct `EvalEnv`. -/

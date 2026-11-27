@@ -41,13 +41,27 @@ inductive LocalBinding where
        (captured : List (String × LocalBinding))
   | builtin (name : String) (arity : Nat)
   | inst (decl : InstanceDecl) (captured : List (String × LocalBinding))
+  | thunk (expr : Expr) (captured : List (String × LocalBinding))
+          (modScope : Option String) (substs : List (String × Expr))
 
-/-- Closure entry stored in `EvalState` for first-class `LAMBDA` / operator values. -/
+/-- Reserved `.opVal` marker names for lazy functions and lazy filtered sets over infinite domains. -/
+private def lazyFnMarker : String := "<lazyFn>"
+private def lazyFilterMarker : String := "<lazyFilter>"
+
+/-- Closure entry stored in `EvalState` for first-class `LAMBDA`, operator values, lazy functions,
+    and lazy filtered sets over infinite domains. -/
 inductive ClosureEntry where
   | lambda (params : Array Ident) (body : Expr) (captured : List (String × LocalBinding))
   | userOp (opDef : OpDef) (moduleScope : Option String) (substs : List (String × Expr))
   | localOp (params : Array OpParam) (body : Expr) (captured : List (String × LocalBinding))
   | stdOp (name : String) (arity : Nat)
+  | lazyFn (fnName : Option String) (bounds : Array Bound) (body : Expr)
+           (domVal : TlaValue) (captured : List (String × LocalBinding))
+           (modScope : Option String) (substs : List (String × Expr))
+           (excepts : Array (List TlaValue × TlaValue))
+  | lazyFilter (bound : Bound) (pred : Expr) (baseVal : TlaValue)
+               (captured : List (String × LocalBinding))
+               (modScope : Option String) (substs : List (String × Expr))
 
 /-- Mutable evaluation state threaded through expression evaluation. -/
 structure EvalState where
@@ -129,6 +143,83 @@ private def resolveConstant (ctx : EvalCtx) (name : String) : Option TlaValue :=
     | none => ctx.env.constants.get? name
   | none => ctx.env.constants.get? name
 
+/-- Map user-definable `BinaryOp` constructors to their TLA+ operator symbol names. -/
+private def binaryOpSymbol : BinaryOp → Option String
+  | .add => some "+"
+  | .sub => some "-"
+  | .mul => some "*"
+  | .div => some "\\div"
+  | .fdiv => some "/"
+  | .mod => some "%"
+  | .pow => some "^"
+  | .range => some ".."
+  | .lt => some "<"
+  | .gt => some ">"
+  | .le => some "<="
+  | .ge => some ">="
+  | .subset => some "\\subset"
+  | .supseteq => some "\\supseteq"
+  | .supset => some "\\supset"
+  | .sqsubseteq => some "\\sqsubseteq"
+  | .sqsupseteq => some "\\sqsupseteq"
+  | .sqsubset => some "\\sqsubset"
+  | .sqsupset => some "\\sqsupset"
+  | .concat => some "\\o"
+  | .mapTo => some ":>"
+  | .fnMerge => some "@@"
+  | .bagAdd => some "\\oplus"
+  | .bagSub => some "\\ominus"
+  | .custom s => some s
+  | _ => none
+
+/-- Map user-definable `UnaryOp` constructors to their TLA+ operator symbol names. -/
+private def unaryOpSymbol : UnaryOp → Option String
+  | .neg => some "-."
+  | .transClosure => some "^+"
+  | .reflTransClosure => some "^*"
+  | .seqClosure => some "^#"
+  | .custom s => some s
+  | _ => none
+
+/-- Check whether `sym` has an active user/local definition (distinct from standard builtins). -/
+private def hasUserDefForSymbol (ctx : EvalCtx) (sym : String) : Bool :=
+  match lookupLocal ctx.locals sym with
+  | some (.op _ _ _ _ _) => true
+  | some (.val (.opVal _ _ _)) => true
+  | _ =>
+    if ctx.env.opArgOverrides.contains sym then true
+    else if (resolveOpDef ctx sym).isSome then true
+    else false
+
+/-- Check whether an argument expression in an action call may reference a state variable,
+    a primed expression, a call-by-name thunk, or a 0-arity operator (requiring lazy call-by-name
+    binding so primed/variable targets like `M!Jump(x, x')` and `Op(x) == UNCHANGED x` work). -/
+private partial def exprMayNeedThunk (ctx : EvalCtx) (e : Expr) : Bool :=
+  match e with
+  | .intLit _ | .strLit _ | .boolLit _ | .decimalLit _ | .opRef _ => false
+  | .unary .prime _ => true
+  | .ident name =>
+    match lookupLocal ctx.locals name with
+    | some (.val _) => false
+    | some (.thunk _ _ _ _) => true
+    | some _ => true
+    | none =>
+      if ctx.env.varIndex.contains name then true
+      else if (lookupSubst ctx.substs name).isSome then true
+      else if (resolveConstant ctx name).isSome then false
+      else if (stdConstant? name).isSome then false
+      else true
+  | .tuple elems => elems.any (exprMayNeedThunk ctx)
+  | .unary _ arg => exprMayNeedThunk ctx arg
+  | .binary _ l r => exprMayNeedThunk ctx l || exprMayNeedThunk ctx r
+  | .conj xs _ | .disj xs _ | .product xs | .setEnum xs => xs.any (exprMayNeedThunk ctx)
+  | .ite c t f => exprMayNeedThunk ctx c || exprMayNeedThunk ctx t || exprMayNeedThunk ctx f
+  | .apply _ args => args.any (exprMayNeedThunk ctx)
+  | .fnApply f args => exprMayNeedThunk ctx f || args.any (exprMayNeedThunk ctx)
+  | .fieldAccess r _ => exprMayNeedThunk ctx r
+  | .label _ _ b => exprMayNeedThunk ctx b
+  | _ => true
+
 /-- Convert a complete `Array TlaValue` state into `Array (Option TlaValue)`. -/
 @[inline] def toOptState (s : Array TlaValue) : Array (Option TlaValue) :=
   s.map some
@@ -164,8 +255,17 @@ mutual
       | some v => return (v, st)
       | none => evalErr "'@' used outside of EXCEPT expression." .eval
     | .opRef op =>
-      let arity := (stdOpArity? op).getD 2
-      return registerClosure op arity (.stdOp op arity) st
+      match lookupLocal ctx.locals op with
+      | some (.op opName params body _ captured) =>
+        return registerClosure opName params.size (.localOp params body captured) st
+      | some (.val v@(.opVal _ _ _)) => return (v, st)
+      | _ =>
+        match resolveOpDef ctx op with
+        | some od =>
+          return registerClosure od.name od.params.size (.userOp od ctx.moduleScope ctx.substs) st
+        | none =>
+          let arity := (stdOpArity? op).getD 2
+          return registerClosure op arity (.stdOp op arity) st
     | .lambda params body =>
       return registerClosure "<lambda>" params.size (.lambda params body ctx.locals) st
     | .label _ _ body =>
@@ -254,16 +354,31 @@ mutual
       return (mkSet vals, curSt)
     | .setFilter bound pred =>
       let (domVal, st1) ← evalExprCore ctx bound.domain st
-      let elems ← toSetArray domVal maxSz
-      let mut curSt := st1
-      let mut kept : Array TlaValue := #[]
-      for elem in elems do
-        let loc' ← bindPattern bound.pattern elem ctx.locals
-        let (res, st') ← evalExprCore { ctx with locals := loc' } pred curSt
-        curSt := st'
-        if ← asBool res then
-          kept := kept.push elem
-      return (.set kept, curSt)
+      match domVal with
+      | .opVal name _ _ =>
+        if name == lazyFilterMarker then
+          return registerClosure lazyFilterMarker 0
+            (.lazyFilter bound pred domVal ctx.locals ctx.moduleScope ctx.substs) st1
+        else
+          evalErr s!"Attempted to filter non-set {formatValue domVal}" .typeError
+      | _ =>
+        match toSetArray domVal maxSz with
+        | .ok elems =>
+          let mut curSt := st1
+          let mut kept : Array TlaValue := #[]
+          for elem in elems do
+            let loc' ← bindPattern bound.pattern elem ctx.locals
+            let (res, st') ← evalExprCore { ctx with locals := loc' } pred curSt
+            curSt := st'
+            if ← asBool res then
+              kept := kept.push elem
+          return (.set kept, curSt)
+        | .error e =>
+          if e.kind != .setBound && domVal.isSet then
+            return registerClosure lazyFilterMarker 0
+              (.lazyFilter bound pred domVal ctx.locals ctx.moduleScope ctx.substs) st1
+          else
+            return ← .error e
     | .setMap body bounds =>
       let (vals, st') ← evalSetMap ctx bounds 0 body #[] st
       return (mkSet vals, st')
@@ -294,8 +409,16 @@ mutual
       let keyVal :=
         if argVals.size == 1 then argVals[0]!
         else .tuple argVals
-      let res ← apply fv keyVal
-      return (res, curSt)
+      match fv with
+      | .opVal name _ cid =>
+        if name == lazyFnMarker then
+          return ← applyLazyFn ctx cid keyVal curSt
+        else
+          let res ← apply fv keyVal
+          return (res, curSt)
+      | _ =>
+        let res ← apply fv keyVal
+        return (res, curSt)
     | .record fields =>
       let mut curSt := st
       let mut rfs : Array (String × TlaValue) := Array.mkEmpty fields.size
@@ -337,12 +460,43 @@ mutual
             let keyVal := if idxVals.size == 1 then idxVals[0]! else .tuple idxVals
             pathKeys := pathKeys ++ [keyVal]
         -- Extract current value at path (for `@`), if path exists in domain
-        match selectExceptPath curFn pathKeys with
-        | none => pure () -- out-of-domain EXCEPT is a no-op in TLC
-        | some oldVal =>
-          let (newVal, st') ← evalExprCore { ctx with exceptAt := some oldVal } upd.value curSt
-          curSt := st'
-          curFn ← exceptUpdate curFn pathKeys (fun _ => .ok newVal)
+        match curFn with
+        | .opVal name _ cid =>
+          if name == lazyFnMarker then
+            let (oldOpt, st') ← selectLazyFnPath ctx cid pathKeys curSt
+            curSt := st'
+            match oldOpt with
+            | none => pure ()
+            | some oldVal =>
+              let (newVal, st'') ← evalExprCore { ctx with exceptAt := some oldVal } upd.value curSt
+              curSt := st''
+              if h : cid < curSt.closures.size then
+                match curSt.closures[cid] with
+                | .lazyFn fnNameOpt bounds body domVal cap modSc substs excepts =>
+                  -- Capture the original un-excepted recursive function in `cap` so `F` inside `body`
+                  -- still refers to the original definition rather than the EXCEPT'd copy!
+                  let cap' := match fnNameOpt with
+                    | some fnName => (fnName, .val (.opVal lazyFnMarker 0 cid)) :: cap
+                    | none => cap
+                  let (newFn, st''') := registerClosure lazyFnMarker 0
+                    (.lazyFn none bounds body domVal cap' modSc substs (excepts.push (pathKeys, newVal))) curSt
+                  curFn := newFn
+                  curSt := st'''
+                | _ => pure ()
+          else
+            match selectExceptPath curFn pathKeys with
+            | none => pure ()
+            | some oldVal =>
+              let (newVal, st') ← evalExprCore { ctx with exceptAt := some oldVal } upd.value curSt
+              curSt := st'
+              curFn ← exceptUpdate curFn pathKeys (fun _ => .ok newVal)
+        | _ =>
+          match selectExceptPath curFn pathKeys with
+          | none => pure () -- out-of-domain EXCEPT is a no-op in TLC
+          | some oldVal =>
+            let (newVal, st') ← evalExprCore { ctx with exceptAt := some oldVal } upd.value curSt
+            curSt := st'
+            curFn ← exceptUpdate curFn pathKeys (fun _ => .ok newVal)
       return (curFn, curSt)
     | .boxAction action sub =>
       -- `[A]_v` evaluated on a transition (curState, nextState)
@@ -419,6 +573,14 @@ mutual
       return registerClosure bName arity (.stdOp bName arity) st
     | some (.inst _ _) =>
       return ← evalErr s!"Instance '{name}' cannot be used as a standalone value." .eval
+    | some (.thunk expr capLoc capMod capSubst) =>
+      return ← evalExprCore {
+        ctx with
+        locals := capLoc
+        moduleScope := capMod
+        substs := capSubst
+        depth := ctx.depth + 1
+      } expr st
     | none => pure ()
     -- 2. Check active `INSTANCE WITH` substitutions
     match lookupSubst ctx.substs name with
@@ -460,7 +622,20 @@ mutual
     match stdConstant? name with
     | some v => return (v, st)
     | none => pure ()
-    -- 7. Check 0-arity standard ops (`JavaTime`, `Trace`, `CounterExample`)
+    -- 6b. `TLCExt!Trace`: requires a complete state (fails in POSTCONDITION / ASSUME / partial Init)
+    if name == "Trace" then
+      let mut missing : Array String := #[]
+      for i in [:ctx.env.varNames.size] do
+        if (ctx.curState.getD i none).isNone then
+          missing := missing.push ctx.env.varNames[i]!
+      if !missing.isEmpty then
+        let plural := if missing.size > 1 then "s" else ""
+        return ← evalErr s!"In evaluating TLCExt!Trace, the state is not completely specified yet (variable{plural} {String.intercalate ", " missing.toList} undefined)." .eval
+      let mut fields : Array (String × TlaValue) := Array.mkEmpty ctx.env.varNames.size
+      for i in [:ctx.env.varNames.size] do
+        fields := fields.push (ctx.env.varNames[i]!, (ctx.curState.getD i none).getD (.bool false))
+      return (.tuple #[mkRecord fields], st)
+    -- 7. Check 0-arity standard ops (`JavaTime`, `CounterExample`)
     match stdOpArity? name with
     | some 0 =>
       let (v, rt') ← evalStdOp name #[] st.runtime
@@ -470,61 +645,178 @@ mutual
     | none =>
       evalErr s!"Unresolved identifier '{name}'." .eval
 
-  /-- Evaluate a recursive function definition `f[x \in S] == body`. -/
+  /-- Evaluate a membership test `elem \in setVal`, supporting lazy filtered sets over infinite domains. -/
+  partial def evalIsMemberCore (ctx : EvalCtx) (elem setVal : TlaValue) (st : EvalState) :
+      EvalM (Bool × EvalState) := do
+    match setVal with
+    | .opVal name _ cid =>
+      if name == lazyFilterMarker then
+        if h : cid < st.closures.size then
+          match st.closures[cid] with
+          | .lazyFilter bound pred baseVal capLoc modSc substs =>
+            let (inBase, st1) ← evalIsMemberCore ctx elem baseVal st
+            if !inBase then return (false, st1)
+            let loc' ← bindPattern bound.pattern elem capLoc
+            let (pv, st2) ← evalExprCore {
+              ctx with
+              locals := loc'
+              moduleScope := modSc
+              substs := substs
+              depth := ctx.depth + 1
+            } pred st1
+            return (← asBool pv, st2)
+          | _ => evalErr s!"Invalid lazy filter reference #{cid}." .eval
+        else
+          evalErr s!"Invalid lazy filter reference #{cid}." .eval
+      else
+        let ok ← isMember elem setVal st.runtime.maxSetSize
+        return (ok, st)
+    | _ =>
+      let ok ← isMember elem setVal st.runtime.maxSetSize
+      return (ok, st)
+
+  /-- Apply a lazy function closure (`ClosureEntry.lazyFn`) to `keyVal` without enumerating its domain. -/
+  partial def applyLazyFn (ctx : EvalCtx) (cid : Nat) (keyVal : TlaValue) (st : EvalState) :
+      EvalM (TlaValue × EvalState) := do
+    if h : cid < st.closures.size then
+      match st.closures[cid] with
+      | .lazyFn fnNameOpt bounds body domVal captured modScope substs excepts =>
+        let (inDom, st1) ← evalIsMemberCore ctx keyVal domVal st
+        if !inDom then
+          return ← evalErr s!"Attempted to apply lazy function to out-of-domain argument {formatValue keyVal}" .domainError
+        -- Check EXCEPT overrides in reverse (most recent wins)
+        let mut idx := excepts.size
+        while idx > 0 do
+          idx := idx - 1
+          let (path, overrideVal) := excepts[idx]!
+          match path with
+          | [k] =>
+            if ← tlaEqual k keyVal st1.runtime.maxSetSize then
+              return (overrideVal, st1)
+          | _ => pure ()
+        -- Bind bound variable(s) to keyVal
+        let mut loc := captured
+        if bounds.size == 1 then
+          loc ← bindPattern bounds[0]!.pattern keyVal loc
+        else
+          let seq ← asSequence keyVal
+          if seq.size != bounds.size then
+            return ← evalErr s!"Lazy function expected {bounds.size}-tuple argument, got {formatValue keyVal}" .domainError
+          for i in [:bounds.size] do
+            loc ← bindPattern bounds[i]!.pattern seq[i]! loc
+        if let some fnName := fnNameOpt then
+          loc := (fnName, .val (.opVal lazyFnMarker 0 cid)) :: loc
+        let (baseRes, st2) ← evalExprCore {
+          ctx with
+          locals := loc
+          moduleScope := modScope
+          substs := substs
+          depth := ctx.depth + 1
+        } body st1
+        -- Apply any deeper multi-step EXCEPT paths matching `keyVal` in chronological order
+        let mut res := baseRes
+        for (path, overrideVal) in excepts do
+          match path with
+          | k :: rest =>
+            if !rest.isEmpty then
+              if ← tlaEqual k keyVal st2.runtime.maxSetSize then
+                res ← exceptUpdate res rest (fun _ => .ok overrideVal)
+          | [] => pure ()
+        return (res, st2)
+      | _ => evalErr s!"Invalid lazy function reference #{cid}." .eval
+    else
+      evalErr s!"Invalid lazy function reference #{cid}." .eval
+
+  /-- Select existing value at a multi-step path on a lazy function (for `EXCEPT` `@`). -/
+  partial def selectLazyFnPath (ctx : EvalCtx) (cid : Nat) (path : List TlaValue) (st : EvalState) :
+      EvalM (Option TlaValue × EvalState) := do
+    match path with
+    | [] => return (some (.opVal lazyFnMarker 0 cid), st)
+    | k :: rest =>
+      match applyLazyFn ctx cid k st with
+      | .ok (val, st1) =>
+        if rest.isEmpty then return (some val, st1)
+        else return (selectExceptPath val rest, st1)
+      | .error e =>
+        if e.kind == .domainError then return (none, st)
+        else return ← .error e
+
+  /-- Compute the symbolic domain value of a multi-bound function constructor without enumerating infinite domains. -/
+  partial def evalBoundDomainVal (ctx : EvalCtx) (bounds : Array Bound) (st : EvalState) :
+      EvalM (TlaValue × EvalState) := do
+    if bounds.size == 1 then
+      evalExprCore ctx bounds[0]!.domain st
+    else
+      let mut curSt := st
+      let mut doms : Array TlaValue := Array.mkEmpty bounds.size
+      for b in bounds do
+        let (dv, st') ← evalExprCore ctx b.domain curSt
+        curSt := st'
+        doms := doms.push dv
+      return (.lazySet (.product doms), curSt)
+
+  /-- Evaluate a recursive function definition `f[x \in S] == body`.
+      Materializes eagerly on finite domains and stays lazy on infinite domains (`Nat`, `Int`, `STRING`, etc.). -/
   partial def evalRecursiveFunc (ctx : EvalCtx) (fnName : String) (body : Expr) (st : EvalState) :
       EvalM (TlaValue × EvalState) := do
     match body with
     | .fnConstruct bounds fnBody =>
-      -- Evaluate domain(s) first, then evaluate each key with a memoized self-function!
       let maxSz := st.runtime.maxSetSize
-      let (bindings, st1) ← enumerateBounds ctx bounds maxSz st
-      -- Build recursive self-call via lazy repeated evaluation over bounded keys
-      let mut curSt := st1
-      let mut memo : Std.HashMap TlaValue TlaValue := {}
-      -- Evaluate iteratively; if `f[k]` calls `f[k']`, compute on demand up to `maxDepth`
-      let rec evalAt (key : TlaValue) (bLoc : List (String × LocalBinding))
-          (memoMap : Std.HashMap TlaValue TlaValue) (depth : Nat) (s : EvalState) :
-          EvalM (TlaValue × Std.HashMap TlaValue TlaValue × EvalState) := do
-        if depth ≥ 256 then
-          return ← evalErr s!"Recursion limit exceeded in recursive function '{fnName}'." .eval
-        match memoMap.get? key with
-        | some v => return (v, memoMap, s)
-        | none =>
-          -- Build partial `.fn` from currently computed entries for `fnName`
-          let curEntries := memoMap.toList.toArray
-          let curFn := mkFn curEntries
-          let locWithSelf := (fnName, .val curFn) :: bLoc
-          match evalExprCore { ctx with locals := locWithSelf, depth := ctx.depth + 1 } fnBody s with
-          | .ok (v, s') =>
-            return (v, memoMap.insert key v, s')
-          | .error e =>
-            return ← .error e
-      -- Multi-pass fixpoint over domain elements handles arbitrary dependency ordering
-      -- (e.g., `f[n \in 0..5] == IF n = 0 THEN 1 ELSE n * f[n - 1]`)!
-      let mut remaining := bindings
-      let mut pass : Nat := 0
-      let maxPasses := bindings.size + 1
-      while !remaining.isEmpty && pass < maxPasses do
-        pass := pass + 1
-        let mut nextRem : Array (TlaValue × List (String × LocalBinding)) := #[]
-        let mut progressed := false
-        let mut lastErr : Option TlaError := none
-        for (key, bLoc) in remaining do
-          match evalAt key bLoc memo 0 curSt with
-          | .ok (_, memo', s') =>
-            memo := memo'
-            curSt := s'
-            progressed := true
-          | .error e =>
-            lastErr := some e
-            nextRem := nextRem.push (key, bLoc)
-        if !progressed then
-          match lastErr with
-          | some e => return ← .error e
-          | none => break
-        remaining := nextRem
-      let entries := memo.toList.toArray
-      return (mkFn entries, curSt)
+      -- First check whether all domain expressions evaluate cleanly and whether they are enumerable
+      let (domVal, st0) ← evalBoundDomainVal ctx bounds st
+      match enumerateBounds ctx bounds maxSz st0 with
+      | .error e =>
+        if e.kind == .setBound then
+          return ← .error e
+        else if domVal.isSet || (match domVal with | .opVal n _ _ => n == lazyFilterMarker | _ => false) then
+          return registerClosure lazyFnMarker 0
+            (.lazyFn (some fnName) bounds fnBody domVal ctx.locals ctx.moduleScope ctx.substs #[]) st0
+        else
+          return ← .error e
+      | .ok (bindings, st1) =>
+        -- Build recursive self-call via lazy repeated evaluation over bounded keys
+        let mut curSt := st1
+        let mut memo : Std.HashMap TlaValue TlaValue := {}
+        let rec evalAt (key : TlaValue) (bLoc : List (String × LocalBinding))
+            (memoMap : Std.HashMap TlaValue TlaValue) (depth : Nat) (s : EvalState) :
+            EvalM (TlaValue × Std.HashMap TlaValue TlaValue × EvalState) := do
+          if depth ≥ 256 then
+            return ← evalErr s!"Recursion limit exceeded in recursive function '{fnName}'." .eval
+          match memoMap.get? key with
+          | some v => return (v, memoMap, s)
+          | none =>
+            let curEntries := memoMap.toList.toArray
+            let curFn := mkFn curEntries
+            let locWithSelf := (fnName, .val curFn) :: bLoc
+            match evalExprCore { ctx with locals := locWithSelf, depth := ctx.depth + 1 } fnBody s with
+            | .ok (v, s') =>
+              return (v, memoMap.insert key v, s')
+            | .error e =>
+              return ← .error e
+        let mut remaining := bindings
+        let mut pass : Nat := 0
+        let maxPasses := bindings.size + 1
+        while !remaining.isEmpty && pass < maxPasses do
+          pass := pass + 1
+          let mut nextRem : Array (TlaValue × List (String × LocalBinding)) := #[]
+          let mut progressed := false
+          let mut lastErr : Option TlaError := none
+          for (key, bLoc) in remaining do
+            match evalAt key bLoc memo 0 curSt with
+            | .ok (_, memo', s') =>
+              memo := memo'
+              curSt := s'
+              progressed := true
+            | .error e =>
+              lastErr := some e
+              nextRem := nextRem.push (key, bLoc)
+          if !progressed then
+            match lastErr with
+            | some e => return ← .error e
+            | none => break
+          remaining := nextRem
+        let entries := memo.toList.toArray
+        return (mkFn entries, curSt)
     | _ =>
       evalExprCore ctx body st
 
@@ -563,18 +855,28 @@ mutual
           return (acc.push (.tuple keys, curLoc), s)
       go 0 ctx.locals #[] st #[]
 
-  /-- Evaluate function construction `[x \in S |-> body]`. -/
+  /-- Evaluate function construction `[x \in S |-> body]`, staying lazy over infinite domains (`Nat`, `Int`, etc.). -/
   partial def evalFnConstruct (ctx : EvalCtx) (bounds : Array Bound) (body : Expr) (st : EvalState) :
       EvalM (TlaValue × EvalState) := do
     let maxSz := st.runtime.maxSetSize
-    let (bindings, st1) ← enumerateBounds ctx bounds maxSz st
-    let mut curSt := st1
-    let mut entries : Array (TlaValue × TlaValue) := Array.mkEmpty bindings.size
-    for (key, bLoc) in bindings do
-      let (v, st') ← evalExprCore { ctx with locals := bLoc } body curSt
-      curSt := st'
-      entries := entries.push (key, v)
-    return (mkFn entries, curSt)
+    let (domVal, st0) ← evalBoundDomainVal ctx bounds st
+    match enumerateBounds ctx bounds maxSz st0 with
+    | .error e =>
+      if e.kind == .setBound then
+        return ← .error e
+      else if domVal.isSet || (match domVal with | .opVal n _ _ => n == lazyFilterMarker | _ => false) then
+        return registerClosure lazyFnMarker 0
+          (.lazyFn none bounds body domVal ctx.locals ctx.moduleScope ctx.substs #[]) st0
+      else
+        return ← .error e
+    | .ok (bindings, st1) =>
+      let mut curSt := st1
+      let mut entries : Array (TlaValue × TlaValue) := Array.mkEmpty bindings.size
+      for (key, bLoc) in bindings do
+        let (v, st') ← evalExprCore { ctx with locals := bLoc } body curSt
+        curSt := st'
+        entries := entries.push (key, v)
+      return (mkFn entries, curSt)
 
   /-- Evaluate an operator application `op(args...)`. -/
   partial def evalApply (ctx : EvalCtx) (op : String) (args : Array Expr) (st : EvalState) :
@@ -689,7 +991,12 @@ mutual
     | .lambda ps b =>
       .ok (.op "<lambda>" (ps.map fun n => { name := n, arity := 0 }) b false ctx.locals)
     | .opRef op =>
-      .ok (.builtin op arity)
+      match lookupLocal ctx.locals op with
+      | some b => .ok b
+      | none =>
+        match resolveOpDef ctx op with
+        | some od => .ok (.op od.name od.params od.body od.isFuncDef [])
+        | none => .ok (.builtin op arity)
     | .ident name =>
       match lookupLocal ctx.locals name with
       | some b => .ok b
@@ -729,14 +1036,62 @@ mutual
       | .stdOp name _ =>
         let (v, rt') ← evalStdOp name argVals st.runtime
         return (v, { st with runtime := rt' })
+      | .lazyFn _ _ _ _ _ _ _ _ =>
+        evalErr "Lazy function must be applied with f[x], not operator syntax f(x)." .typeError
+      | .lazyFilter _ _ _ _ _ _ =>
+        evalErr "Filtered set is not an operator." .typeError
     else
       evalErr s!"Invalid closure reference #{cid}." .eval
 
-  /-- Evaluate a standard operator application (including higher-order ops like `SelectSeq`/`SortSeq`/`BagOfAll`). -/
+  /-- Evaluate a standard operator application (including higher-order ops and lazy values). -/
   partial def evalStdApply (ctx : EvalCtx) (name : String) (args : Array Expr) (st : EvalState) :
       EvalM (TlaValue × EvalState) := do
     let (argVals, st1) ← evalArgs ctx args st
     match name with
+    | "\\in" =>
+      if argVals.size != 2 then return ← evalErr "\\in expects 2 arguments." .eval
+      let (ok, st2) ← evalIsMemberCore ctx argVals[0]! argVals[1]! st1
+      return (.bool ok, st2)
+    | "\\notin" =>
+      if argVals.size != 2 then return ← evalErr "\\notin expects 2 arguments." .eval
+      let (ok, st2) ← evalIsMemberCore ctx argVals[0]! argVals[1]! st1
+      return (.bool !ok, st2)
+    | "IsFiniteSet" =>
+      if argVals.size != 1 then return ← evalErr "IsFiniteSet expects 1 argument." .eval
+      match argVals[0]! with
+      | .opVal marker _ cid =>
+        if marker == lazyFilterMarker then
+          if h : cid < st1.closures.size then
+            match st1.closures[cid] with
+            | .lazyFilter _ _ baseVal _ _ _ =>
+              match isFiniteSet baseVal st1.runtime.maxSetSize with
+              | .ok true => return (.bool true, st1)
+              | _ =>
+                return ← evalErr s!"Attempted to check if expression of form \{x \\in S : p(x)} is a finite set, but cannot check if S:\n{formatValue baseVal}\nis finite." .eval
+            | _ => pure ()
+        else if marker == lazyFnMarker then
+          return ← evalErr "Attempted to check if lazy function is a finite set." .eval
+      | _ => pure ()
+      let (res, rt') ← evalStdOp name argVals st1.runtime
+      return (res, { st1 with runtime := rt' })
+    | "TLCEval" =>
+      if argVals.size != 1 then return ← evalErr "TLCEval expects 1 argument." .eval
+      match argVals[0]! with
+      | .opVal marker _ _ =>
+        if marker == lazyFnMarker || marker == lazyFilterMarker then
+          return ← evalErr "Attempted to enumerate an infinite lazy function or filtered set in TLCEval." .eval
+      | _ => pure ()
+      let (res, rt') ← evalStdOp name argVals st1.runtime
+      return (res, { st1 with runtime := rt' })
+    | "Cardinality" =>
+      if argVals.size != 1 then return ← evalErr "Cardinality expects 1 argument." .eval
+      match argVals[0]! with
+      | .opVal marker _ _ =>
+        if marker == lazyFilterMarker then
+          return ← evalErr "Attempted to compute cardinality of an unenumerable filtered set." .eval
+      | _ => pure ()
+      let (res, rt') ← evalStdOp name argVals st1.runtime
+      return (res, { st1 with runtime := rt' })
     | "SelectSeq" | "SortSeq" | "BagOfAll" | "TLCGetAndSet" =>
       let callOp : TlaValue → Array TlaValue → TlcRuntime → EvalM (TlaValue × TlcRuntime) :=
         fun fnVal callArgs rt => do
@@ -754,6 +1109,10 @@ mutual
   /-- Evaluate a unary prefix/postfix operator. -/
   partial def evalUnary (ctx : EvalCtx) (op : UnaryOp) (arg : Expr) (st : EvalState) :
       EvalM (TlaValue × EvalState) := do
+    if ctx.env.hasCustomOpDefs || !ctx.locals.isEmpty then
+      if let some sym := unaryOpSymbol op then
+        if hasUserDefForSymbol ctx sym then
+          return ← evalApply ctx sym #[arg] st
     match op with
     | .not =>
       let (v, st1) ← evalExprCore ctx arg st
@@ -772,6 +1131,14 @@ mutual
       return (res, { st1 with runtime := rt' })
     | .domain =>
       let (v, st1) ← evalExprCore ctx arg st
+      match v with
+      | .opVal marker _ cid =>
+        if marker == lazyFnMarker then
+          if h : cid < st1.closures.size then
+            match st1.closures[cid] with
+            | .lazyFn _ _ _ domVal _ _ _ _ => return (domVal, st1)
+            | _ => pure ()
+      | _ => pure ()
       return (← domain v, st1)
     | .prime =>
       evalExprCore { ctx with primed := true } arg st
@@ -795,9 +1162,13 @@ mutual
     let eq ← tlaEqual before after st2.runtime.maxSetSize
     return (eq, st2)
 
-  /-- Evaluate a binary infix operator (with short-circuiting for `=>`). -/
+  /-- Evaluate a binary infix operator (respecting user-defined infix operators and short-circuiting `=>`). -/
   partial def evalBinary (ctx : EvalCtx) (op : BinaryOp) (lhs rhs : Expr) (st : EvalState) :
       EvalM (TlaValue × EvalState) := do
+    if ctx.env.hasCustomOpDefs || !ctx.locals.isEmpty then
+      if let some sym := binaryOpSymbol op then
+        if hasUserDefForSymbol ctx sym then
+          return ← evalApply ctx sym #[lhs, rhs] st
     let maxSz := st.runtime.maxSetSize
     match op with
     | .implies =>
@@ -836,11 +1207,13 @@ mutual
     | .mem =>
       let (lv, st1) ← evalExprCore ctx lhs st
       let (rv, st2) ← evalExprCore ctx rhs st1
-      return (.bool (← isMember lv rv maxSz), st2)
+      let (ok, st3) ← evalIsMemberCore ctx lv rv st2
+      return (.bool ok, st3)
     | .notMem =>
       let (lv, st1) ← evalExprCore ctx lhs st
       let (rv, st2) ← evalExprCore ctx rhs st1
-      return (.bool !(← isMember lv rv maxSz), st2)
+      let (ok, st3) ← evalIsMemberCore ctx lv rv st2
+      return (.bool !ok, st3)
     | .subseteq =>
       let (lv, st1) ← evalExprCore ctx lhs st
       let (rv, st2) ← evalExprCore ctx rhs st1
@@ -1123,27 +1496,40 @@ mutual
     return (!succs.isEmpty, st1)
 
   /-- Determine if an expression statically refers to a state variable (or primed variable when `!isInit`),
-      returning its variable slot index if assignable (respecting `INSTANCE WITH` substitutions). -/
+      returning its variable slot index if assignable (respecting `INSTANCE WITH` substitutions and
+      call-by-name action parameter thunks like `M!Jump(x, x')`). -/
   partial def extractAssignTarget (ctx : EvalCtx) (isInit : Bool) (e : Expr) : Option Nat :=
     if isInit then
       match e with
       | .ident name =>
-        if (lookupLocal ctx.locals name).isSome then none
-        else
+        match lookupLocal ctx.locals name with
+        | some (.thunk expr capLoc capMod capSubst) =>
+          extractAssignTarget { ctx with locals := capLoc, moduleScope := capMod, substs := capSubst } true expr
+        | some _ => none
+        | none =>
           match lookupSubst ctx.substs name with
-          | some repl => extractAssignTarget { ctx with substs := [] } true repl
+          | some repl => extractAssignTarget { ctx with substs := [], moduleScope := none } true repl
           | none => ctx.env.varIndex.get? name
       | .label _ _ b => extractAssignTarget ctx isInit b
       | _ => none
     else
       match e with
+      | .ident name =>
+        -- A call-by-name thunk parameter bound to a primed expression (e.g. `b` bound to `x'` in `M!Jump(x, x')`)!
+        match lookupLocal ctx.locals name with
+        | some (.thunk expr capLoc capMod capSubst) =>
+          extractAssignTarget { ctx with locals := capLoc, moduleScope := capMod, substs := capSubst } false expr
+        | _ => none
       | .unary .prime inner =>
         match inner with
         | .ident name =>
-          if (lookupLocal ctx.locals name).isSome then none
-          else
+          match lookupLocal ctx.locals name with
+          | some (.thunk expr capLoc capMod capSubst) =>
+            extractAssignTarget { ctx with locals := capLoc, moduleScope := capMod, substs := capSubst } true expr
+          | some _ => none
+          | none =>
             match lookupSubst ctx.substs name with
-            | some repl => extractAssignTarget { ctx with substs := [] } true repl
+            | some repl => extractAssignTarget { ctx with substs := [], moduleScope := none } true repl
             | none => ctx.env.varIndex.get? name
         | _ => none
       | .label _ _ b => extractAssignTarget ctx isInit b
@@ -1165,37 +1551,66 @@ mutual
       let idxs := xs.filterMap (extractAssignTarget ctx isInit)
       if idxs.size == xs.size then some idxs else none
 
-  /-- Extract variable indices referenced inside `UNCHANGED e` (unfolding 0-arity `vars == <<x, y>>` aliases
-      and `INSTANCE WITH` substitutions). -/
-  partial def extractUnchangedVars (ctx : EvalCtx) (e : Expr) (vis : Std.HashSet String := {}) :
-      Option (Array Nat) :=
-    match e with
+  /-- Strictly sequential `UNCHANGED target` solver matching TLC `Tool.java#processUnchangedImpl`:
+      - Tuple `<<e1, e2, ...>>`: processes components strictly left-to-right (so `UNCHANGED <<x, x + 1>>`
+        assigns `x'` before comparing `(x + 1)' = x + 1`, while `UNCHANGED <<x + 1, x>>` fails).
+      - Variables, 0-arity operator aliases, `INSTANCE WITH` substitutions, and call-by-name action
+        parameter thunks (`Op(x) == UNCHANGED x`, `Op(<<x, y>>) == UNCHANGED <<x, y>>`): assign in place.
+      - Arbitrary expressions: compare `before = after` under the current `partialSt`. -/
+  partial def solveUnchanged (ctx : EvalCtx) (target : Expr)
+      (partialSt : Array (Option TlaValue)) (st : EvalState)
+      (vis : Std.HashSet String := {}) :
+      EvalM (Option (Array (Option TlaValue)) × EvalState) := do
+    let maxSz := st.runtime.maxSetSize
+    match target with
+    | .label _ _ b => solveUnchanged ctx b partialSt st vis
+    | .tuple elems =>
+      let mut curP := partialSt
+      let mut curSt := st
+      for el in elems do
+        match ← solveUnchanged ctx el curP curSt vis with
+        | (none, st') => return (none, st')
+        | (some p', st') =>
+          curP := p'
+          curSt := st'
+      return (some curP, curSt)
     | .ident name =>
-      if (lookupLocal ctx.locals name).isSome then none
-      else
+      match lookupLocal ctx.locals name with
+      | some (.thunk expr capLoc capMod capSubst) =>
+        solveUnchanged { ctx with locals := capLoc, moduleScope := capMod, substs := capSubst } expr partialSt st vis
+      | some (.op opName params body isFuncDef capLoc) =>
+        if params.isEmpty && !isFuncDef && !vis.contains opName then
+          solveUnchanged { ctx with locals := capLoc } body partialSt st (vis.insert opName)
+        else
+          let (ok, st1) ← evalUnchanged (makeSolverCtx ctx false partialSt) target st
+          return (if ok then some partialSt else none, st1)
+      | some _ =>
+        let (ok, st1) ← evalUnchanged (makeSolverCtx ctx false partialSt) target st
+        return (if ok then some partialSt else none, st1)
+      | none =>
         match lookupSubst ctx.substs name with
-        | some repl => extractUnchangedVars { ctx with substs := [] } repl vis
+        | some repl =>
+          solveUnchanged { ctx with substs := [], moduleScope := none } repl partialSt st vis
         | none =>
           match ctx.env.varIndex.get? name with
-          | some idx => some #[idx]
+          | some idx =>
+            match ctx.curState.getD idx none with
+            | none => return ← unassignedErr name false
+            | some curVal =>
+              let pOpt ← assignVarSlot partialSt idx curVal maxSz
+              return (pOpt, st)
           | none =>
-            if vis.contains name then none
-            else
+            if !vis.contains name then
               match resolveOpDef ctx name with
               | some od =>
                 if od.params.isEmpty && !od.isFuncDef then
-                  extractUnchangedVars ctx od.body (vis.insert name)
-                else none
-              | none => none
-    | .tuple elems => Id.run do
-      let mut out : Array Nat := #[]
-      for el in elems do
-        match extractUnchangedVars ctx el vis with
-        | some idxs => out := out ++ idxs
-        | none => return none
-      return some out
-    | .label _ _ b => extractUnchangedVars ctx b vis
-    | _ => none
+                  return ← solveUnchanged { ctx with locals := [] } od.body partialSt st (vis.insert name)
+              | none => pure ()
+            let (ok, st1) ← evalUnchanged (makeSolverCtx ctx false partialSt) target st
+            return (if ok then some partialSt else none, st1)
+    | _ =>
+      let (ok, st1) ← evalUnchanged (makeSolverCtx ctx false partialSt) target st
+      return (if ok then some partialSt else none, st1)
 
   /-- Assign a single variable slot `idx := val` in `partialSt`, or check equality if already assigned. -/
   partial def assignVarSlot (partialSt : Array (Option TlaValue)) (idx : Nat) (val : TlaValue)
@@ -1267,23 +1682,9 @@ mutual
     | .unary .unchanged target =>
       if isInit then
         return ← evalErr "UNCHANGED is not valid in Init predicate." .eval
-      match extractUnchangedVars evalCtx target with
-      | some idxs =>
-        let mut p := partialSt
-        for idx in idxs do
-          match ctx.curState.getD idx none with
-          | none =>
-            let vn := ctx.env.varNames.getD idx s!"#{idx}"
-            return ← unassignedErr vn false
-          | some curVal =>
-            match ← assignVarSlot p idx curVal maxSz with
-            | some p' => p := p'
-            | none => return (#[], st)
-        return (#[p], st)
-      | none =>
-        -- General expression `UNCHANGED expr`: evaluate as guard
-        let (ok, st1) ← evalUnchanged evalCtx target st
-        return (if ok then #[partialSt] else #[], st1)
+      match ← solveUnchanged evalCtx target partialSt st with
+      | (some p', st1) => return (#[p'], st1)
+      | (none, st1) => return (#[], st1)
     | .boxAction act sub =>
       if isInit then
         return ← evalErr "[A]_v is not valid in Init predicate." .eval
@@ -1388,6 +1789,8 @@ mutual
           return (if ← asBool v then #[partialSt] else #[], st1)
       | some (.val v) =>
         return (if ← asBool v then #[partialSt] else #[], st)
+      | some (.thunk expr capLoc capMod capSubst) =>
+        solveAction { ctx with locals := capLoc, moduleScope := capMod, substs := capSubst, depth := ctx.depth + 1 } isInit expr partialSt st
       | _ =>
         match resolveOpDef ctx name with
         | some od =>
@@ -1422,7 +1825,8 @@ mutual
       let (v, st1) ← evalExprCore evalCtx e st
       return (if ← asBool v then #[partialSt] else #[], st1)
 
-  /-- Unfold a parameterized operator call as an action. -/
+  /-- Unfold a parameterized operator call as an action, using call-by-name thunks for arguments
+      that may reference state variables or primed expressions (e.g. `M!Jump(x, x')`, `Op(x)`). -/
   partial def solveOpAction (ctx : EvalCtx) (isInit : Bool) (params : Array OpParam) (body : Expr)
       (baseLocals : List (String × LocalBinding)) (modScope : Option String) (substs : List (String × Expr))
       (args : Array Expr) (partialSt : Array (Option TlaValue)) (st : EvalState) :
@@ -1438,10 +1842,18 @@ mutual
       if p.arity > 0 then
         let b ← bindHigherOrderArg evalCtx a p.arity
         callLocals := (p.name, b) :: callLocals
+      else if exprMayNeedThunk evalCtx a then
+        callLocals := (p.name, .thunk a ctx.locals ctx.moduleScope ctx.substs) :: callLocals
       else
-        let (v, st') ← evalExprCore evalCtx a curSt
-        curSt := st'
-        callLocals := (p.name, .val v) :: callLocals
+        match evalExprCore evalCtx a curSt with
+        | .ok (v, st') =>
+          curSt := st'
+          callLocals := (p.name, .val v) :: callLocals
+        | .error e =>
+          if isUnassignedErr e then
+            callLocals := (p.name, .thunk a ctx.locals ctx.moduleScope ctx.substs) :: callLocals
+          else
+            return ← .error e
     solveAction {
       ctx with
       locals := callLocals
@@ -1450,27 +1862,52 @@ mutual
       depth := ctx.depth + 1
     } isInit body partialSt curSt
 
-  /-- Unfold `M!Action(args)` as an action. -/
+  /-- Unfold `M!Action(args)` or `M1!M2!Action(args)` as an action. -/
   partial def solveSubexprAction (ctx : EvalCtx) (isInit : Bool) (selectors : Array SubexprSelector)
       (partialSt : Array (Option TlaValue)) (st : EvalState) :
       EvalM (Array (Array (Option TlaValue)) × EvalState) := do
     let evalCtx := makeSolverCtx ctx isInit partialSt
-    if selectors.size == 2 then
-      match selectors[0]!, selectors[1]! with
-      | .name headName headArgs, .name opName opArgs =>
-        match ctx.env.instances.get? headName with
-        | some im =>
-          let mut extraSubsts : List (String × Expr) := []
-          for s in im.substs do
+    if selectors.size ≥ 2 then
+      match selectors[0]! with
+      | .name headName headArgs =>
+        let mut extraSubsts : List (String × Expr) := []
+        -- Handle local `LET` `INSTANCE`
+        if selectors.size == 2 then
+          if let some (.inst instDecl _) := lookupLocal ctx.locals headName then
+            for s in instDecl.substitutions do
+              extraSubsts := (s.target, s.expr) :: extraSubsts
+            for i in [:min instDecl.params.size headArgs.size] do
+              extraSubsts := (instDecl.params[i]!.name, headArgs[i]!) :: extraSubsts
+            if let .name opName opArgs := selectors[1]! then
+              if let some od := ctx.env.moduleOpDefs.get? (instDecl.moduleName, opName) then
+                return ← solveOpAction ctx isInit od.params od.body [] (some instDecl.moduleName) extraSubsts opArgs partialSt st
+        -- Handle top-level / nested `INSTANCE` chains
+        if let some im0 := ctx.env.instances.get? headName then
+          for s in im0.substs do
             extraSubsts := (s.target, s.expr) :: extraSubsts
-          for i in [:min im.params.size headArgs.size] do
-            extraSubsts := (im.params[i]!.name, headArgs[i]!) :: extraSubsts
-          match im.opDefs.get? opName with
-          | some od =>
-            return ← solveOpAction ctx isInit od.params od.body [] (some im.moduleName) extraSubsts opArgs partialSt st
-          | none => pure ()
-        | none => pure ()
-      | _, _ => pure ()
+          for i in [:min im0.params.size headArgs.size] do
+            extraSubsts := (im0.params[i]!.name, headArgs[i]!) :: extraSubsts
+          let mut curIm := im0
+          let mut pos : Nat := 1
+          let mut okChain := true
+          while pos + 1 < selectors.size do
+            match selectors[pos]! with
+            | .name subAlias subArgs =>
+              match curIm.subInstances.get? subAlias >>= ctx.env.instances.get? with
+              | some nextIm =>
+                for s in nextIm.substs do
+                  extraSubsts := (s.target, s.expr) :: extraSubsts
+                for i in [:min nextIm.params.size subArgs.size] do
+                  extraSubsts := (nextIm.params[i]!.name, subArgs[i]!) :: extraSubsts
+                curIm := nextIm
+                pos := pos + 1
+              | none => okChain := false; break
+            | _ => okChain := false; break
+          if okChain then
+            if let .name opName opArgs := selectors[pos]! then
+              if let some od := curIm.opDefs.get? opName then
+                return ← solveOpAction ctx isInit od.params od.body [] (some curIm.moduleName) extraSubsts opArgs partialSt st
+      | _ => pure ()
     let (v, st1) ← evalExprCore evalCtx (.subexpr selectors) st
     return (if ← asBool v then #[partialSt] else #[], st1)
 
