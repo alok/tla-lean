@@ -95,10 +95,22 @@ def main : IO UInt32 := do
       let c ← assertEq "spec" o.specFile? (some "Spec.tla")
       return a && b && c)
 
-  -- 6. Validation errors
+  -- 6. Validation errors & edge-case CLI flags
   ok := ok && (← assertErr "fp out of range" (parseArgs ["-fp", "131", "Spec.tla"]))
+  ok := ok && (← assertErr "fpbits out of range" (parseArgs ["-fpbits", "31", "Spec.tla"]))
+  ok := ok && (← assertErr "suppressMessages unknown code" (parseArgs ["-suppressMessages", "999999", "Spec.tla"]))
+  ok := ok && (← assertErr "dump unknown format" (parseArgs ["-dump", "bogus,foo", "Spec.tla"]))
+  ok := ok && (← assertErr "dump dot bad opt" (parseArgs ["-dump", "dot,bogus", "out", "Spec.tla"]))
   ok := ok && (← assertErr "workers zero" (parseArgs ["-workers", "0", "Spec.tla"]))
   ok := ok && (← assertErr "missing spec" (parseArgs ["-tool", "-workers", "1"]))
+  ok := ok && (← assertOk "case-insensitive -DUMPTRACE JSON & metadir dump"
+    (parseArgs ["-metadir", "/tmp/m", "-dump", "dot,actionlabels", "${metadir}/g", "-DUMPTRACE", "JSON", "t.json", "Spec.tla"])
+    fun o => do
+      let a ← assertEq "dump path" (o.dump.map (·.file)) (some "/tmp/m/g.dot")
+      let b ← assertEq "dumpTrace" o.dumpTrace (some ({ format := "json", file := "t.json" } : TraceIO))
+      return a && b)
+  ok := ok && (← assertEq "optimistic prob zero" (formatOptimisticProb 10 10) "0.0")
+  ok := ok && (← assertEq "optimistic prob non-zero" (formatOptimisticProb 26 45) "2.7E-17")
 
   -- 7. Message framing & exact TLC templates
   ok := ok && (← assertEq "tool framing 2199"

@@ -106,7 +106,19 @@ private def violationLabel? : CheckStatus → Option String
   | .assertFailed m => some m
   | .evalError m _ => some m
 
-private def emitTrace (opts : CliOptions) (varNames : Array String) (v : ViolationInfo)
+private def formatActionLabel (env : EvalEnv) (actName? : Option String) : String :=
+  match actName? with
+  | none => "Action"
+  | some name =>
+    match env.opDefs.get? name with
+    | some od =>
+      if od.span.start.line > 0 then
+        s!"{name} line {od.span.start.line}, col {od.span.start.column} to line {od.span.stop.line}, col {od.span.stop.column} of module {env.rootModuleName}"
+      else
+        name
+    | none => name
+
+private def emitTrace (opts : CliOptions) (env : EvalEnv) (v : ViolationInfo)
     (isLiveness : Bool) : IO Unit := do
   if isLiveness then
     IO.println (msgCounterexampleHeader opts.toolMode)
@@ -117,8 +129,8 @@ private def emitTrace (opts : CliOptions) (varNames : Array String) (v : Violati
     let prev? := if idx > 0 then some v.trace[idx - 1]! else none
     let lbl :=
       if idx == 0 then "Initial predicate"
-      else step.actionName.getD "Action"
-    let body := formatTraceStepState varNames step prev? opts.diffTrace opts.terse
+      else formatActionLabel env step.actionName
+    let body := formatTraceStepState env.varNames step prev? opts.diffTrace opts.terse
     IO.println (msgTraceStep opts.toolMode (idx + 1) lbl body)
   if isLiveness then
     if v.stutters then
@@ -126,8 +138,26 @@ private def emitTrace (opts : CliOptions) (varNames : Array String) (v : Violati
     else if let some ls := v.loopStart then
       let loopLbl :=
         if ls == 0 then "Initial predicate"
-        else (v.trace.getD ls default).actionName.getD "Action"
+        else formatActionLabel env (v.trace.getD ls default).actionName
       IO.println (msgBackToState opts.toolMode (ls + 1) loopLbl)
+
+private def computeOutdegreeFromGraph (g : StateGraph) : Option (Nat × Nat × Nat × Nat) :=
+  if g.edges.isEmpty then none
+  else Id.run do
+    let n := g.edges.size
+    let mut degs : Array Nat := Array.mkEmpty n
+    let mut total : Nat := 0
+    for es in g.edges do
+      let d := es.size
+      degs := degs.push d
+      total := total + d
+    let sorted := degs.qsort (· < ·)
+    let minD := sorted[0]!
+    let maxD := sorted[n - 1]!
+    let avgD := (total + n / 2) / n
+    let p95Idx := min (n - 1) ((n * 95) / 100)
+    let p95D := sorted[p95Idx]!
+    return some (avgD, minD, maxD, p95D)
 
 private def emitCheckOutput (opts : CliOptions) (env : EvalEnv) (res : CheckResult) : IO Unit := do
   -- Emit Print/PrintT outputs outside TLC STARTMSG framing (or to -userFile)
@@ -173,7 +203,8 @@ private def emitCheckOutput (opts : CliOptions) (env : EvalEnv) (res : CheckResu
 
   match res.status with
   | .ok =>
-    IO.println (msgSuccess opts.toolMode)
+    let prob := formatOptimisticProb res.distinctStates res.generatedStates
+    IO.println (msgSuccess opts.toolMode prob)
   | .assumptionViolated name =>
     IO.println (msgAssumptionFalse opts.toolMode name)
   | .postconditionViolated name =>
@@ -181,7 +212,7 @@ private def emitCheckOutput (opts : CliOptions) (env : EvalEnv) (res : CheckResu
   | .deadlock =>
     IO.println (msgDeadlock opts.toolMode)
     if let some v := res.violation then
-      emitTrace opts env.varNames v false
+      emitTrace opts env v false
   | .invariantViolated name onInit =>
     if onInit then
       let stStr := match res.violation with
@@ -194,15 +225,15 @@ private def emitCheckOutput (opts : CliOptions) (env : EvalEnv) (res : CheckResu
     else
       IO.println (msgInvariantViolated opts.toolMode name)
       if let some v := res.violation then
-        emitTrace opts env.varNames v false
+        emitTrace opts env v false
   | .actionPropViolated name =>
     IO.println (msgActionPropViolated opts.toolMode name)
     if let some v := res.violation then
-      emitTrace opts env.varNames v false
+      emitTrace opts env v false
   | .livenessViolated names =>
     IO.println (msgTemporalViolated opts.toolMode names)
     if let some v := res.violation then
-      emitTrace opts env.varNames v true
+      emitTrace opts env v true
   | .assertFailed msg =>
     IO.println (msgAssertViolation opts.toolMode msg)
   | .evalError msg kind =>
@@ -211,12 +242,20 @@ private def emitCheckOutput (opts : CliOptions) (env : EvalEnv) (res : CheckResu
     | .moduleError => IO.println (msgParseError opts.toolMode msg)
     | _ => IO.println (formatMessage opts.toolMode 1000 .error msg)
 
-  -- Emit stats and depth (per Section 4 of CLI_COMPAT_SPEC.md)
+  -- Emit stats, depth, and 2268 outdegree summary (per Section 4 of CLI_COMPAT_SPEC.md)
   match res.status with
   | .evalError _ .configError | .evalError _ .moduleError => pure ()
   | _ =>
     IO.println (msgStats opts.toolMode res.generatedStates res.distinctStates res.queuedStates)
     IO.println (msgDepth opts.toolMode res.depth)
+    if res.status == .ok && res.distinctStates > 0 then
+      match res.graph?.bind computeOutdegreeFromGraph with
+      | some (avgD, minD, maxD, p95D) =>
+        IO.println (msgOutdegree opts.toolMode avgD minD maxD p95D)
+      | none =>
+        let transitions := res.generatedStates - res.initialGenerated
+        let avgD := (transitions + res.distinctStates / 2) / res.distinctStates
+        IO.println (msgOutdegree opts.toolMode avgD avgD avgD avgD)
 
 private def runCheckCommand (opts : CliOptions) : IO UInt32 := do
   match ← parseSpecAndConfig opts with
@@ -277,6 +316,13 @@ private def runCheckCommand (opts : CliOptions) : IO UInt32 := do
         IO.println scRes.json
         return scRes.exitCode
 
+    -- Verify `-loadTrace` file exists before running model checker (TLC exits 75 if missing)
+    if let some lt := opts.loadTrace then
+      let lpath : System.FilePath := lt.file
+      if !(← lpath.pathExists) then
+        IO.println (formatMessage opts.toolMode 1000 .error s!"Trace file not found: {lt.file}")
+        return ExitCode.specEvalFailure
+
     -- Parse any CLI `-inv <expr>` runtime invariants
     let mut extraInvs : Array (String × Expr) := #[]
     for idx in [:opts.runtimeInvs.size] do
@@ -316,12 +362,16 @@ private def runCheckCommand (opts : CliOptions) : IO UInt32 := do
     -- Handle `-dump` export if requested and graph was captured
     if let some dumpOpts := opts.dump then
       if let some graph := res.graph? then
+        let dumpPath : System.FilePath := dumpOpts.file
+        if let some parent := dumpPath.parent then
+          if parent.toString != "" && parent.toString != "." then
+            IO.FS.createDirAll parent
         match dumpOpts.format with
         | .plain =>
-          IO.FS.writeFile dumpOpts.file (exportPlainDump env graph)
+          IO.FS.writeFile dumpPath (exportPlainDump env graph)
         | .dot dopts =>
           match exportDotGraph env graph dopts.actionLabels dopts.colorize dopts.strict dopts.stuttering opts.fpIndex with
-          | .ok dotStr => IO.FS.writeFile dumpOpts.file dotStr
+          | .ok dotStr => IO.FS.writeFile dumpPath dotStr
           | .error err =>
             IO.println (formatMessage opts.toolMode 1000 .error err.message)
             return exitCodeOfErrorKind err.kind
@@ -332,7 +382,10 @@ private def runCheckCommand (opts : CliOptions) : IO UInt32 := do
 def main (args : List String) : IO UInt32 := do
   match parseArgs args with
   | .error err =>
-    IO.eprintln s!"Error: {err}\nRun `tla-lean --help` for usage."
+    if args.contains "-tool" then
+      IO.println (formatMessage true 2100 .error s!"{err}\nUsage: java tlc2.TLC [-help] [-option] inputfile")
+    else
+      IO.eprintln s!"Error: {err}\nRun `tla-lean --help` for usage."
     return ExitCode.usageError
   | .ok opts =>
     match opts.command with

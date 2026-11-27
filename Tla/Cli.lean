@@ -203,32 +203,86 @@ private def parseSimulateOpts (generate : Bool) (raw : String) : Except String S
       throw s!"unknown -simulate option: '{part}'"
   return res
 
-private def parseDotFormat (fmt : String) : DotDumpOptions :=
-  let parts := fmt.splitOn ","
-  {
-    actionLabels := parts.contains "actionlabels"
-    colorize := parts.contains "colorize"
-    constrained := parts.contains "constrained"
-    strict := parts.contains "strict"
-    snapshot := parts.contains "snapshot"
-    stuttering := parts.contains "stuttering"
-  }
+private def parseDotFormat (fmt : String) : Except String DotDumpOptions := do
+  let parts := fmt.toLower.splitOn ","
+  let mut opts : DotDumpOptions := {}
+  for p in parts do
+    match p with
+    | "dot" | "" => pure ()
+    | "actionlabels" => opts := { opts with actionLabels := true }
+    | "colorize" => opts := { opts with colorize := true }
+    | "constrained" => opts := { opts with constrained := true }
+    | "strict" => opts := { opts with strict := true }
+    | "snapshot" => opts := { opts with snapshot := true }
+    | "stuttering" => opts := { opts with stuttering := true }
+    | other => throw s!"unknown -dump dot option: '{other}'"
+  return opts
 
 private def isDotFormatArg (s : String) : Bool :=
-  s == "dot" || s.startsWith "dot,"
+  let low := s.toLower
+  low == "dot" || low.startsWith "dot,"
 
 private def ensureExt (path ext : String) : String :=
   if path.endsWith ext then path else path ++ ext
 
-private def parseCodeList (s : String) : Except String (Array Nat) := do
+private def inAnyRange (ranges : Array (Int × Int)) (c : Int) : Bool :=
+  ranges.any fun (lo, hi) => lo <= c && c <= hi
+
+private def tlcMessageCodeRanges : Array (Int × Int) := #[
+  (-123456, -123456), (-1, 0), (1000, 1003), (1005, 1005), (1101, 1102),
+  (2000, 2001), (2100, 2149), (2154, 2274), (2279, 2287), (2300, 2301),
+  (2400, 2405), (2501, 2502), (2772, 2780), (3000, 3002), (3100, 3114),
+  (4000, 4002), (5001, 5007), (7000, 7010), (20000, 20000)
+]
+
+private def sanyErrorCodeRanges : Array (Int × Int) := #[
+  (4003, 4005), (4200, 4206), (4220, 4224), (4240, 4247), (4260, 4262),
+  (4270, 4275), (4290, 4294), (4310, 4315), (4330, 4337), (4350, 4357)
+]
+
+private def isSanyWarningCode (c : Int) : Bool :=
+  4800 <= c && c <= 4805
+
+private def parseValidatedCodeList (s : String) (isSuppress : Bool) : Except String (Array Nat) := do
   let mut out : Array Nat := #[]
   for tok in s.splitOn "," do
     let t := tok.trimAscii.toString
     if t.isEmpty then continue
-    match parseNatStrict t with
-    | some n => out := out.push n
-    | none => throw s!"invalid message code '{t}'"
+    match parseIntStrict t with
+    | none => throw s!"For input string: \"{t}\""
+    | some c =>
+      if inAnyRange tlcMessageCodeRanges c then
+        out := out.push c.toNat
+      else if isSanyWarningCode c then
+        out := out.push c.toNat
+      else if inAnyRange sanyErrorCodeRanges c then
+        if isSuppress then
+          throw s!"code {c} is an error and cannot be suppressed."
+        else
+          out := out.push c.toNat
+      else
+        throw s!"unknown message code: {c}"
   return out
+
+private def validDumpTraceFormats : Array String :=
+  #["json", "tla", "tlc", "tlcplain", "tlctespec", "tlcaction", "dot"]
+
+private def validLoadTraceFormats : Array String :=
+  #["tlc", "json"]
+
+private def validatePostCondition (target : String) : Except String String := do
+  let parts := target.splitOn "!"
+  if parts.length != 2 then
+    throw s!"Module!Operator for postCondition must be of the form module!operator. Encountered: {target}"
+  let modPart := parts[0]!
+  let opPart := parts[1]!
+  if modPart.isEmpty then
+    throw s!"Module name for postCondition required. Encountered: {target}"
+  if containsSubstr modPart "." then
+    throw s!"Module name for postCondition must not contain a dot. Encountered: {modPart}"
+  if containsSubstr opPart "." then
+    throw s!"Operator name for postCondition must not contain a dot. Encountered: {opPart}"
+  return target
 
 private def splitLibraryPaths (s : String) : Array String :=
   (s.splitOn ":").foldl (init := #[]) fun acc p =>
@@ -258,7 +312,7 @@ where
   | [], libs => return (none, libs, [])
 
 /-- Parse full CLI arguments into `CliOptions`. -/
-def parseArgs (rawArgs : List String) : Except String CliOptions := do
+partial def parseArgs (rawArgs : List String) : Except String CliOptions := do
   if rawArgs.isEmpty then
     return { command := .help }
   let (jvmCmd?, jvmLibs, args0) ← stripJvmPrefix rawArgs
@@ -281,8 +335,20 @@ def parseArgs (rawArgs : List String) : Except String CliOptions := do
   let opts ← loop args1 initOpts
   if opts.command == .help || opts.command == .version then
     return opts
+  if opts.noWarning && !opts.suppressMessages.isEmpty then
+    throw "-nowarning already suppresses all warnings, making -suppressMessages redundant."
+  for c in opts.suppressMessages do
+    if opts.messagesAsErrors.contains c then
+      throw s!"code {c} was set to both -suppressMessages and -messagesAsErrors"
   if opts.specFiles.isEmpty then
     throw "missing TLA+ specification file"
+  -- Expand `${metadir}` placeholder in -dump path if present
+  let opts := match opts.dump with
+    | some d =>
+      let mdir := opts.metaDir.getD "states"
+      let expanded := d.file.replace "${metadir}" mdir
+      { opts with dump := some { d with file := expanded } }
+    | none => opts
   return opts
 where
   loop (xs : List String) (opts : CliOptions) : Except String CliOptions :=
@@ -378,12 +444,16 @@ where
       throw "missing argument for -lncheck"
     -- Dump & output formatting
     | "-dump" :: a :: rest =>
-      if isDotFormatArg a then
+      if a.startsWith "class," then
+        throw s!"Trying to instantiate a custom IStateWriter implementation {(a.drop 6).toString}."
+      else if isDotFormatArg a then
         match rest with
-        | f :: rest' =>
-          let dopts := parseDotFormat a
+        | f :: rest' => do
+          let dopts ← parseDotFormat a
           loop rest' { opts with dump := some { format := .dot dopts, file := ensureExt f ".dot" } }
         | [] => throw "missing file argument for -dump dot"
+      else if containsSubstr a "," then
+        throw s!"unknown -dump format: '{a}'"
       else
         loop rest { opts with dump := some { format := .plain, file := ensureExt a ".dump" } }
     | "-dump" :: [] =>
@@ -417,9 +487,11 @@ where
     | "-fpmem" :: v :: rest => loop rest { opts with fpMem := some v }
     | "-fpmem" :: [] => throw "missing argument for -fpmem"
     | "-fpbits" :: v :: rest =>
-      match parseNatStrict v with
-      | some n => loop rest { opts with fpBits := some n }
-      | none => throw s!"invalid -fpbits value: '{v}'"
+      match parseIntStrict v with
+      | some n =>
+        if 0 <= n && n <= 30 then loop rest { opts with fpBits := some n.toNat }
+        else throw s!"Value in interval [0, 30] for fpbits required. But encountered {v}"
+      | none => throw s!"An integer for fpbits required. But encountered {v}"
     | "-fpbits" :: [] => throw "missing argument for -fpbits"
     | "-coverage" :: v :: rest =>
       match parseNatStrict v with
@@ -441,25 +513,34 @@ where
       | some n => loop rest { opts with invLevel := some n }
       | none => throw s!"invalid -invlevel value: '{v}'"
     | "-invlevel" :: [] => throw "missing argument for -invlevel"
-    | "-postCondition" :: p :: rest =>
-      loop rest { opts with postCondition := some p }
+    | "-postCondition" :: p :: rest => do
+      let valid ← validatePostCondition p
+      loop rest { opts with postCondition := some valid }
     | "-postCondition" :: [] => throw "missing argument for -postCondition"
     | "-dumpTrace" :: fmt :: f :: rest =>
-      loop rest { opts with dumpTrace := some { format := fmt, file := f } }
+      if validDumpTraceFormats.contains fmt.toLower then
+        loop rest { opts with dumpTrace := some { format := fmt.toLower, file := f } }
+      else
+        throw s!"Unknown format {fmt} given to -dumpTrace."
     | "-dumpTrace" :: _ => throw "missing format/file arguments for -dumpTrace"
     | "-loadTrace" :: fmt :: f :: rest =>
-      loop rest { opts with loadTrace := some { format := fmt, file := f } }
+      if validLoadTraceFormats.contains fmt.toLower then
+        loop rest { opts with loadTrace := some { format := fmt.toLower, file := f } }
+      else
+        throw s!"Unknown format {fmt} given to -loadTrace."
     | "-loadTrace" :: _ => throw "missing format/file arguments for -loadTrace"
     | "-userFile" :: f :: rest => loop rest { opts with userFile := some f }
     | "-userFile" :: [] => throw "missing argument for -userFile"
     | "-suppressMessages" :: s :: rest => do
-      let codes ← parseCodeList s
+      let codes ← parseValidatedCodeList s true
       loop rest { opts with suppressMessages := opts.suppressMessages ++ codes }
     | "-suppressMessages" :: [] => throw "missing argument for -suppressMessages"
     | "-messagesAsErrors" :: s :: rest => do
-      let codes ← parseCodeList s
+      let codes ← parseValidatedCodeList s false
       loop rest { opts with messagesAsErrors := opts.messagesAsErrors ++ codes }
     | "-messagesAsErrors" :: [] => throw "missing argument for -messagesAsErrors"
+    | "-generateSpecTE" :: "nomonolith" :: rest => loop rest opts
+    | "-generateSpecTE" :: rest => loop rest opts
     -- tla-lean extensions
     | "--statechart-json" :: rest => loop rest { opts with statechartJson := true }
     | "--chart-budget" :: n :: rest =>
@@ -476,16 +557,49 @@ where
     | "--emit-cert" :: rest => loop rest { opts with emitCert := true }
     | "--json" :: rest => loop rest { opts with jsonOutput := true }
     | "--no-typed" :: rest => loop rest { opts with noTyped := true }
-    -- Inline -DTLA-Library anywhere in args
+    -- Case-insensitive TLC flags & inline -DTLA-Library
     | arg :: rest =>
+      let low := arg.toLower
       if arg.startsWith "-DTLA-Library=" then
         let dirs := splitLibraryPaths (arg.drop 14).toString
         loop rest { opts with libraryPaths := opts.libraryPaths ++ dirs }
+      else if low == "-dumptrace" then
+        match rest with
+        | fmt :: f :: rest' =>
+          if validDumpTraceFormats.contains fmt.toLower then
+            loop rest' { opts with dumpTrace := some { format := fmt.toLower, file := f } }
+          else
+            throw s!"Unknown format {fmt} given to -dumpTrace."
+        | _ => throw "missing format/file arguments for -dumpTrace"
+      else if low == "-loadtrace" then
+        match rest with
+        | fmt :: f :: rest' =>
+          if validLoadTraceFormats.contains fmt.toLower then
+            loop rest' { opts with loadTrace := some { format := fmt.toLower, file := f } }
+          else
+            throw s!"Unknown format {fmt} given to -loadTrace."
+        | _ => throw "missing format/file arguments for -loadTrace"
+      else if low == "-postcondition" then
+        match rest with
+        | p :: rest' => do
+          let valid ← validatePostCondition p
+          loop rest' { opts with postCondition := some valid }
+        | [] => throw "missing argument for -postCondition"
+      else if low == "-note" || low == "-notebin" then
+        loop rest opts
+      else if low == "-debugger" then
+        match rest with
+        | nxt :: rest' =>
+          if containsSubstr nxt "port=" || containsSubstr nxt "nosuspend" ||
+             containsSubstr nxt "nohalt" || containsSubstr nxt "suspend" || containsSubstr nxt "halt" then
+            loop rest' opts
+          else
+            loop (nxt :: rest') opts
+        | [] => loop [] opts
       else if arg.startsWith "-" then
         throw s!"unknown option: '{arg}'"
       else
         loop rest { opts with specFiles := opts.specFiles.push arg }
-  termination_by xs.length
 
 /-- Strip `.tla` suffix if present and return the bare module base name. -/
 def moduleBaseName (specPath : String) : String :=
@@ -621,9 +735,48 @@ namespace MsgCode
   def stuttering : Nat := 2218
   def counterexampleHeader : Nat := 2264
   def livenessDone : Nat := 2267
+  def stateGraphOutdegree : Nat := 2268
   def parseError : Nat := 3002
   def configError : Nat := 5001
 end MsgCode
+
+/-- Format TLC's optimistic fingerprint collision probability
+`distinct * (generated - distinct) / 2^64` matching `formatProbability` in `tla-ts/src/tlc/summary.ts`. -/
+def formatOptimisticProb (distinct generated : Nat) : String :=
+  if distinct == 0 || generated <= distinct then
+    "0.0"
+  else
+    let num : Nat := distinct * (generated - distinct)
+    let den : Nat := 1 <<< 64
+    -- Find scientific exponent `exp` such that 10^(exp) <= num/den < 10^(exp+1)
+    -- Since num/den < 1 for realistic runs, scale num by powers of 10 until num*10^k >= den
+    let rec findNegExp (scaled : Nat) (k : Nat) : Nat → Nat × Nat
+      | 0 => (scaled, k)
+      | fuel + 1 =>
+        if scaled >= den then (scaled, k)
+        else findNegExp (scaled * 10) (k + 1) fuel
+    if num >= den then
+      "1.0"
+    else
+      let (scaled, k) := findNegExp num 0 40
+      -- Extract 2 significant digits with rounding: floor((scaled * 100 + den/2) / den)
+      let twoDigits := (scaled * 10 + den / 2) / den
+      if twoDigits >= 100 then
+        let exp := k - 1
+        if exp == 0 then "1.0" else s!"1.0E-{exp}"
+      else
+        let d1 := twoDigits / 10
+        let d2 := twoDigits % 10
+        if k <= 3 then
+          -- Fixed decimal form (>= 1e-3)
+          let zeros := String.ofList (List.replicate (k - 1) '0')
+          s!"0.{zeros}{d1}{d2}"
+        else
+          s!"{d1}.{d2}E-{k}"
+
+def msgOutdegree (toolMode : Bool) (avg minDeg maxDeg p95 : Nat) : String :=
+  formatMessage toolMode MsgCode.stateGraphOutdegree .none
+    s!"The average outdegree of the complete state graph is {avg} (minimum is {minDeg}, the maximum {maxDeg} and the 95th percentile is {p95})."
 
 def msgInitStates (toolMode : Bool) (generated distinct : Nat) (timestamp : String := "1970-01-01 00:00:00") : String :=
   if generated == distinct then
