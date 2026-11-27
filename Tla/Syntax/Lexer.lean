@@ -260,7 +260,7 @@ def findModuleHeader (bs : ByteArray) : Option (Nat × Nat × Nat) :=
           col0 := col0 + 1
         if dashes >= 4 then
           let mut k := i
-          while k < n && (getByte bs k == 32 || getByte bs k == 9) do
+          while k < n && getByte bs k == 32 do
             k := k + 1
           if startsWithAscii bs k "MODULE" then
             return some (start, line, startCol)
@@ -436,10 +436,10 @@ def tokenizeFrom (bs : ByteArray) (startIdx startLine startCol0 : Nat) (stopAtOu
         offset := tokOff
         endOffset := i
       }
-      -- Check if followed by spaces/tabs and `MODULE`
+      -- Check if followed by spaces and `MODULE` (SANY rejects tabs before MODULE)
       let mut k := i
       let mut kCol0 := col0
-      while k < n && (getByte bs k == 32 || getByte bs k == 9) do
+      while k < n && getByte bs k == 32 do
         kCol0 := advanceCol0 kCol0 (getByte bs k)
         k := k + 1
       if startsWithAscii bs k "MODULE" then

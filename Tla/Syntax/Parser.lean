@@ -711,7 +711,7 @@ partial def parseBracket : ParseM Expr := do
     let firstField ← parseField true
     let mut fields : Array (Ident × Expr) := #[firstField]
     while ← accept "," do
-      fields := fields.push (← parseField true)
+      fields := fields.push (← parseField false)
     let _ ← expect "]"
     return if isRec then .record fields else .recordSet fields
 
