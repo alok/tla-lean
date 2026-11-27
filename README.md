@@ -121,7 +121,7 @@ Tla/
 Companion directories (kept outside root `lakefile.toml` so the Reservoir package stays strictly zero-dependency):
 - [`bench/`](bench/) — Isolated Lake workspace with `lean-dojo/LeanProfiler` (`ProfileMain.lean`), `hyperfine` benchmark suite (`run_bench.sh`), and standard TLA+ benchmark specs.
 - [`scripts/diff_harness.mjs`](scripts/diff_harness.mjs) — Stratified differential test runner against `tla-ts` and recorded TLC transcripts.
-- [`docs/`](docs/) — [`CLI_COMPAT_SPEC.md`](docs/CLI_COMPAT_SPEC.md) and [`STATECHART_JSON_SPEC.md`](docs/STATECHART_JSON_SPEC.md).
+- [`docs/`](docs/) — [`DEV_GUIDE.md`](docs/DEV_GUIDE.md) (deep architecture & rebuild-from-scratch guide with Mermaid diagrams), [`CLI_COMPAT_SPEC.md`](docs/CLI_COMPAT_SPEC.md), and [`STATECHART_JSON_SPEC.md`](docs/STATECHART_JSON_SPEC.md).
 
 ---
 
