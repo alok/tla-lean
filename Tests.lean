@@ -1,11 +1,126 @@
 import Tla
 
+open Tla.Cli
+
+private def assertEq {α : Type} [BEq α] [Repr α] (label : String) (actual expected : α) : IO Bool := do
+  if actual == expected then
+    return true
+  else
+    IO.eprintln s!"FAIL [{label}]:\n  actual:   {repr actual}\n  expected: {repr expected}"
+    return false
+
+private def assertOk {α : Type} (label : String) (res : Except String α) (check : α → IO Bool) : IO Bool := do
+  match res with
+  | .ok v => check v
+  | .error e =>
+    IO.eprintln s!"FAIL [{label}]: unexpected error: {e}"
+    return false
+
+private def assertErr {α : Type} (label : String) (res : Except String α) : IO Bool := do
+  match res with
+  | .error _ => return true
+  | .ok _ =>
+    IO.eprintln s!"FAIL [{label}]: expected error, got ok"
+    return false
+
 def main : IO UInt32 := do
-  if Tla.packageName != "tla-lean" then
-    IO.eprintln s!"FAIL: unexpected packageName: {Tla.packageName}"
+  let mut ok := true
+
+  -- Version & package smoke tests
+  ok := ok && (← assertEq "packageName" Tla.packageName "tla-lean")
+  ok := ok && (← assertEq "version" Tla.version "0.1.0")
+
+  -- 1. Ergonomic subcommand `check`
+  ok := ok && (← assertOk "ergonomic check"
+    (parseArgs ["check", "-config", "Foo.cfg", "-workers", "auto", "-deadlock", "--statechart-json", "Foo.tla"])
+    fun o => do
+      let a ← assertEq "cmd" o.command .check
+      let b ← assertEq "cfg" o.configFile (some "Foo.cfg")
+      let c ← assertEq "workers" o.workers .auto
+      let d ← assertEq "deadlock" o.checkDeadlock false
+      let e ← assertEq "statechartJson" o.statechartJson true
+      let f ← assertEq "spec" o.specFile? (some "Foo.tla")
+      return a && b && c && d && e && f)
+
+  -- 2. Direct drop-in TLC mode (packages/conformance invocation shape)
+  ok := ok && (← assertOk "conformance drop-in TLC"
+    (parseArgs ["-tool", "-workers", "1", "-fp", "0", "-seed", "-42", "-lncheck", "final",
+                "-noGenerateSpecTE", "-metadir", "/tmp/.meta", "-config", "M.cfg", "M.tla"])
+    fun o => do
+      let a ← assertEq "cmd" o.command .check
+      let b ← assertEq "toolMode" o.toolMode true
+      let c ← assertEq "workers" o.workers (.fixed 1)
+      let d ← assertEq "fp" o.fpIndex 0
+      let e ← assertEq "seed" o.seed (some (-42))
+      let f ← assertEq "lncheck" o.lncheck .final
+      let g ← assertEq "metaDir" o.metaDir (some "/tmp/.meta")
+      let h ← assertEq "spec" o.specFile? (some "M.tla")
+      return a && b && c && d && e && f && g && h)
+
+  -- 3. JVM-wrapped drop-in TLC mode
+  ok := ok && (← assertOk "JVM-wrapped tlc2.TLC"
+    (parseArgs ["-cp", "tla2tools.jar", "-DTLA-Library=/a:/b", "-Xmx4g", "tlc2.TLC",
+                "-dump", "dot,colorize,actionlabels", "out", "Counter"])
+    fun o => do
+      let a ← assertEq "cmd" o.command .check
+      let b ← assertEq "libs" o.libraryPaths #["/a", "/b"]
+      let c ← assertEq "dump" o.dump (some ({
+        format := .dot { actionLabels := true, colorize := true }
+        file := "out.dot"
+      } : DumpOptions))
+      let d ← assertEq "spec" o.specFile? (some "Counter")
+      return a && b && c && d)
+
+  -- 4. TLAPM / prove & parse modes
+  ok := ok && (← assertOk "tlapm alias"
+    (parseArgs ["tlapm", "Spec.tla"])
+    fun o => do
+      let a ← assertEq "cmd" o.command .prove
+      let b ← assertEq "spec" o.specFile? (some "Spec.tla")
+      return a && b)
+
+  -- 5. -simulate optional arg heuristic (with and without opts)
+  ok := ok && (← assertOk "simulate bare"
+    (parseArgs ["-simulate", "Spec.tla"])
+    fun o => do
+      let a ← assertEq "sim" o.simulate (some ({ generate := false } : SimulateOptions))
+      let b ← assertEq "spec" o.specFile? (some "Spec.tla")
+      return a && b)
+  ok := ok && (← assertOk "simulate with opts"
+    (parseArgs ["-simulate", "num=50,stats=full,sched=rl", "-depth", "20", "Spec.tla"])
+    fun o => do
+      let a ← assertEq "sim" o.simulate (some ({ generate := false, num := some 50, stats := .full, sched := .rl } : SimulateOptions))
+      let b ← assertEq "depth" o.depth 20
+      let c ← assertEq "spec" o.specFile? (some "Spec.tla")
+      return a && b && c)
+
+  -- 6. Validation errors
+  ok := ok && (← assertErr "fp out of range" (parseArgs ["-fp", "131", "Spec.tla"]))
+  ok := ok && (← assertErr "workers zero" (parseArgs ["-workers", "0", "Spec.tla"]))
+  ok := ok && (← assertErr "missing spec" (parseArgs ["-tool", "-workers", "1"]))
+
+  -- 7. Message framing & exact TLC templates
+  ok := ok && (← assertEq "tool framing 2199"
+    (msgStats true 10 5 0)
+    "@!@!@STARTMSG 2199:0 @!@!@\n10 states generated, 5 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2199 @!@!@")
+  ok := ok && (← assertEq "plain singular init 2190"
+    (msgInitStates false 1 1 "2026-11-27 00:00:00")
+    "Finished computing initial states: 1 distinct state generated at 2026-11-27 00:00:00.")
+  ok := ok && (← assertEq "plain plural init 2191"
+    (msgInitStates false 3 2 "2026-11-27 00:00:00")
+    "Finished computing initial states: 3 states generated, with 2 of them distinct at 2026-11-27 00:00:00.")
+  ok := ok && (← assertEq "plain deadlock 2114"
+    (msgDeadlock false)
+    "Error: Deadlock reached.")
+  ok := ok && (← assertEq "tool back-to-state 2122"
+    (msgBackToState true 2 "Next")
+    "@!@!@STARTMSG 2122:4 @!@!@\n2: Back to state: <Next>\n\n@!@!@ENDMSG 2122 @!@!@")
+  ok := ok && (← assertEq "json escaping"
+    (escapeJsonString "a\"b\\c\nd")
+    "a\\\"b\\\\c\\nd")
+
+  if ok then
+    IO.println s!"OK: {Tla.packageName} {Tla.version} CLI & smoke tests passed"
+    return 0
+  else
     return 1
-  if Tla.version.isEmpty then
-    IO.eprintln "FAIL: empty version string"
-    return 1
-  IO.println s!"OK: {Tla.packageName} {Tla.version} smoke test passed"
-  return 0
