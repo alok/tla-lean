@@ -26,6 +26,10 @@ pp.unicode.fun = true
 [[lean_lib]]
 name = "Tla"
 
+[[lean_lib]]
+name = "Tests"
+roots = ["Tests.Suite"]
+
 [[lean_exe]]
 name = "tla-lean"
 root = "Main"

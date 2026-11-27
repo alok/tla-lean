@@ -87,32 +87,35 @@ def prettyBinaryOp : BinaryOp → String
   | .bagSub     => "\\ominus"
   | .custom op  => op
 
-def binaryPrec : BinaryOp → Nat
-  | .implies    => 1
-  | .iff | .leadsTo | .plusArrow => 2
+/-- Exact SANY `(low, high)` precedence range for binary operators. -/
+def binaryPrecRange : BinaryOp → Nat × Nat
+  | .implies    => (1, 1)
+  | .iff | .leadsTo | .plusArrow => (2, 2)
   | .eq | .neq | .lt | .gt | .le | .ge | .mem | .notMem
   | .subseteq | .subset | .supseteq | .supset
-  | .sqsubseteq | .sqsupseteq | .sqsubset | .sqsupset => 5
-  | .compose    => 5
-  | .fnMerge    => 6
-  | .mapTo      => 7
-  | .cup | .cap | .setDiff => 8
-  | .range      => 9
-  | .add | .bagAdd | .mod => 10
-  | .sub | .bagSub => 11
-  | .mul | .div | .fdiv | .concat => 13
-  | .pow        => 14
-  | .custom _   => 10
+  | .sqsubseteq | .sqsupseteq | .sqsubset | .sqsupset => (5, 5)
+  | .compose    => (5, 14)
+  | .fnMerge    => (6, 6)
+  | .mapTo      => (7, 7)
+  | .cup | .cap | .setDiff => (8, 8)
+  | .range      => (9, 9)
+  | .add | .bagAdd => (10, 10)
+  | .mod        => (10, 11)
+  | .sub | .bagSub => (11, 11)
+  | .mul | .div | .fdiv | .concat => (13, 13)
+  | .pow        => (14, 14)
+  | .custom _   => (5, 14)
 
-def unaryPrec : UnaryOp → Nat
-  | .not => 4
-  | .always | .eventually | .enabled | .unchanged => 4
-  | .subset | .union | .domain => 10
-  | .neg => 12
-  | .prime | .transClosure | .reflTransClosure | .seqClosure => 15
-  | .custom _ => 12
+/-- Exact SANY `(low, high)` precedence range for unary operators. -/
+def unaryPrecRange : UnaryOp → Nat × Nat
+  | .not => (4, 4)
+  | .always | .eventually | .enabled | .unchanged => (4, 15)
+  | .subset | .union | .domain => (10, 13)
+  | .neg => (12, 12)
+  | .prime | .transClosure | .reflTransClosure | .seqClosure => (15, 15)
+  | .custom _ => (4, 15)
 
-def exprPrec : Expr → Nat
+def exprLowPrec : Expr → Nat
   | .intLit _ | .decimalLit _ | .strLit _ | .boolLit _
   | .ident _ | .opRef _ | .apply _ _ | .setEnum _ | .setFilter _ _
   | .setMap _ _ | .tuple _ | .fnConstruct _ _ | .fnSet _ _
@@ -120,9 +123,9 @@ def exprPrec : Expr → Nat
   | .boxAction _ _ | .angleAction _ _ | .weakFairness _ _ | .strongFairness _ _
   | .subexpr _ => 17
   | .fnApply _ _ | .fieldAccess _ _ => 16
-  | .unary op _ => unaryPrec op
+  | .unary op _ => (unaryPrecRange op).1
   | .product _ => 10
-  | .binary op _ _ => binaryPrec op
+  | .binary op _ _ => (binaryPrecRange op).1
   | .conj _ _ | .disj _ _ => 3
   | .ite _ _ _ | .caseExpr _ _ | .letIn _ _ | .lambda _ _
   | .forallExpr _ _ | .existsExpr _ _ | .unboundedQuant _ _ _ _
@@ -157,7 +160,7 @@ mutual
 
 partial def prettyExprPrec (minPrec : Nat) (e : Expr) : String :=
   let s := prettyExpr e
-  if exprPrec e < minPrec then s!"({s})" else s
+  if exprLowPrec e < minPrec then s!"({s})" else s
 
 partial def prettyBound : Bound → String
   | .mk pat dom => s!"{prettyPattern pat} \\in {prettyExpr dom}"
@@ -240,14 +243,15 @@ partial def prettyExpr : Expr → String
   | .apply op args =>
     s!"{op}({", ".intercalate (args.toList.map prettyExpr)})"
   | .unary op arg =>
+    let (lo, hi) := unaryPrecRange op
     if isPostfixUnary op then
-      s!"{prettyExprPrec (unaryPrec op) arg}{prettyUnaryOp op}"
+      s!"{prettyExprPrec lo arg}{prettyUnaryOp op}"
     else
-      s!"{prettyUnaryOp op}{prettyExprPrec (unaryPrec op + 1) arg}"
+      s!"{prettyUnaryOp op}{prettyExprPrec (hi + 1) arg}"
   | .binary op lhs rhs =>
-    let p := binaryPrec op
-    let lStr := prettyExprPrec (p + 1) lhs
-    let rStr := prettyExprPrec (p + 1) rhs
+    let (_, hi) := binaryPrecRange op
+    let lStr := prettyExprPrec (hi + 1) lhs
+    let rStr := prettyExprPrec (hi + 1) rhs
     s!"{lStr} {prettyBinaryOp op} {rStr}"
   | .conj items _ =>
     if items.isEmpty then "TRUE"

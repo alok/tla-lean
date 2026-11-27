@@ -1,4 +1,5 @@
 import Tla
+import Tests.Suite
 
 open Tla.Cli
 
@@ -203,8 +204,11 @@ def main : IO UInt32 := do
     ok := ok && (← assertEq "Tlapm proved" pres.proved 2)
     ok := ok && (← assertEq "Tlapm failed" pres.failed 0)
 
+  -- 11. Comprehensive unit test suite (`Tests/Suite.lean`)
+  ok := ok && (← Tests.Suite.runAll)
+
   if ok then
-    IO.println s!"OK: {Tla.packageName} {Tla.version} CLI, Syntax, Core & Proofs tests passed"
+    IO.println s!"OK: {Tla.packageName} {Tla.version} full test suite passed"
     return 0
   else
     return 1
